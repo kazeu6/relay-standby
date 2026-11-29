@@ -107,7 +107,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "25"
+VER_WORKER = "26"
 
 _BUS = [None]
 _KIRIM = []
@@ -407,7 +407,7 @@ def _jaga_anggaran_non_file(body):
             continue
         isi = x.get("content")
         c_len = len(isi) if isinstance(isi, str) else 0
-        if c_len == 0 or (idx_x == last_i and c_len <= 200):
+        if c_len == 0 or (idx_x == last_i and c_len <= 200) or (x.get("role") == "system" and c_len <= 1000):
             baru.append(x)
             continue
         if x.get("imagePath"):
@@ -425,6 +425,9 @@ def _jaga_anggaran_non_file(body):
 
     if baru and isinstance(baru[-1], dict) and baru[-1].get("isFile") and baru[-1].get("role") == "user":
         baru.append({"role": "user", "content": _TUTUP_ISFILE})
+    elif (len(baru) >= 2 and isinstance(baru[-1], dict) and baru[-1].get("role") == "system"
+          and isinstance(baru[-2], dict) and baru[-2].get("isFile") and baru[-2].get("role") == "user"):
+        baru.insert(len(baru) - 1, {"role": "user", "content": _TUTUP_ISFILE})
     body["prompt"] = baru
     return body
 
@@ -559,7 +562,23 @@ def _format_referensi(refs):
     return ("\n\nSources:\n" + "\n".join(baris)) if baris else ""
 
 
-def _susun_turns_classic(turns, allow_vision=True, native_mid_system=False):
+def _opsi_mid_system(opts=None, model_id=MODEL, reas=True):
+    """Tentukan apakah `role: 'system'` tengah/ekor dikirim natif (default True, teruji live 7/7 model).
+
+    Khusus `nvidia-nemotron-3-5-lightning-30b-a3b` saat `reasoning=False`, template model
+    melemah pada tail `system` sehingga fallback ke `user` kecuali diminta eksplisit.
+    """
+    if isinstance(opts, dict) and isinstance(opts.get("native_mid_system"), bool):
+        return opts["native_mid_system"]
+    v = os.environ.get("VENICE_MID_SYSTEM", "1").strip().lower()
+    if v in ("0", "false", "no", "off"):
+        return False
+    if model_id == "nvidia-nemotron-3-5-lightning-30b-a3b" and not reas:
+        return False
+    return True
+
+
+def _susun_turns_classic(turns, allow_vision=True, native_mid_system=True):
     """Ubah daftar `turns` OpenAI-like menjadi `(system_prompt, prompt_array)` natif Classic.
 
     - Memisahkan pesan `system` pembuka ke `systemPrompt`; penanda `system`
@@ -654,6 +673,9 @@ def _susun_turns_classic(turns, allow_vision=True, native_mid_system=False):
 
     if out and out[-1].get("isFile"):
         out.append({"role": "user", "content": _TUTUP_ISFILE})
+    elif (len(out) >= 2 and out[-1].get("role") == "system"
+          and out[-2].get("isFile") and out[-2].get("role") == "user"):
+        out.insert(len(out) - 1, {"role": "user", "content": _TUTUP_ISFILE})
     return sys_txt, out
 
 
@@ -709,7 +731,7 @@ def _classic_body(prompt, lcc_on=True, opts=None):
         sys_txt, p_arr = _susun_turns_classic(
             turns,
             allow_vision=bool(spec.get("vision", False)),
-            native_mid_system=bool(opts.get("native_mid_system")),
+            native_mid_system=_opsi_mid_system(opts, model_id=model_id, reas=reas),
         )
         if sys_txt:
             if len(sys_txt) <= _SYS_MAX_CHARS:
