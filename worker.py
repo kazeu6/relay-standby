@@ -36,6 +36,57 @@ ATTEST_ENV = {
 VER = os.environ.get("VENICE_VER", "interface@20261111.090351+046c490")
 MIDDLEFACE = os.environ.get("VENICE_MIDDLEFACE", "0.1.1234")
 MODEL = "deepseek-v4-1-flash-uncensored"
+MODELS = {
+    "deepseek-v4-1-flash-uncensored": {
+        "context_length": 524288,
+        "reasoning": True,
+        "reason_toggle": True,
+        "vision": True,
+        "max_images": 10,
+    },
+    "qwen3-coder-480b-a35b-instruct-turbo": {
+        "context_length": 256000,
+        "reasoning": False,
+        "reason_toggle": False,
+        "vision": False,
+        "max_images": 0,
+    },
+    "nvidia-nemotron-3-ultra-550b-a55b": {
+        "context_length": 256000,
+        "reasoning": True,
+        "reason_toggle": True,
+        "vision": False,
+        "max_images": 0,
+    },
+    "olafangensan-glm-4.7-flash-heretic": {
+        "context_length": 200000,
+        "reasoning": True,
+        "reason_toggle": True,
+        "vision": False,
+        "max_images": 0,
+    },
+    "venice-uncensored-1-2": {
+        "context_length": 128000,
+        "reasoning": False,
+        "reason_toggle": False,
+        "vision": True,
+        "max_images": 10,
+    },
+    "nvidia-nemotron-3-5-lightning-30b-a3b": {
+        "context_length": 262144,
+        "reasoning": True,
+        "reason_toggle": True,
+        "vision": False,
+        "max_images": 0,
+    },
+    "nvidia-nemotron-3-nano-30b-a3b": {
+        "context_length": 128000,
+        "reasoning": False,
+        "reason_toggle": False,
+        "vision": False,
+        "max_images": 0,
+    },
+}
 
 def _env_int(nama, default):
     v = os.environ.get(nama)
@@ -56,7 +107,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "24"
+VER_WORKER = "25"
 
 _BUS = [None]
 _KIRIM = []
@@ -442,8 +493,22 @@ def _mitigasi_413(body, tahap, lcc_on=True):
     return berubah
 
 
-def _opsi_reasoning(opts=None):
-    """Tentukan flag `reasoning` (per-request opts > env `VENICE_REASONING` > default True)."""
+def _opsi_model(opts=None):
+    """Tentukan `modelId` sah dari `opts` (fallback aman ke `MODEL` default)."""
+    if isinstance(opts, dict):
+        m = opts.get("model")
+        if isinstance(m, str):
+            m = m.strip()
+            if m in MODELS:
+                return m
+    return MODEL
+
+
+def _opsi_reasoning(opts=None, model_id=MODEL):
+    """Tentukan flag `reasoning` (hormati kapabilitas model > opts > env > default True)."""
+    spec = MODELS.get(model_id) or MODELS[MODEL]
+    if not spec.get("reasoning", True):
+        return False
     if isinstance(opts, dict) and isinstance(opts.get("reasoning"), bool):
         return opts["reasoning"]
     v = os.environ.get("VENICE_REASONING", "1").strip().lower()
@@ -454,31 +519,55 @@ def _opsi_reasoning(opts=None):
     return True
 
 
-def _opsi_reasoning_effort(opts=None):
-    """Tentukan tingkat `reasoningEffort` Classic ('low' | 'high' | 'max')."""
-    raw = ""
-    if isinstance(opts, dict) and isinstance(opts.get("reasoning_effort"), str):
-        raw = opts["reasoning_effort"].strip().lower()
-    if not raw:
-        raw = (os.environ.get("VENICE_REASONING_EFFORT") or "high").strip().lower()
-    if raw in ("minimal", "low"):
-        return "low"
-    if raw in ("xhigh", "max"):
-        return "max"
-    if raw in ("medium", "high", "on", "enabled"):
-        return "high"
-    return "high"
+def _terapkan_prefix_toggle(p_arr, reas):
+    """Opsional: prepend `/think ` atau `/no_think ` pada pesan user terakhir sesuai klien web Venice."""
+    if not isinstance(p_arr, list) or not p_arr:
+        return
+    for item in reversed(p_arr):
+        if isinstance(item, dict) and item.get("role") == "user" and not item.get("isFile"):
+            isi = item.get("content")
+            if isinstance(isi, str):
+                low = isi.lstrip().lower()
+                if not (low.startswith("/think") or low.startswith("/no_think")):
+                    item["content"] = ("%s %s" % ("/think" if reas else "/no_think", isi)).strip()
+            return
 
 
-def _susun_turns_classic(turns):
+def _format_referensi(refs):
+    """Format daftar `references` dari Venice web search menjadi blok sumber singkat."""
+    if not isinstance(refs, list) or not refs:
+        return ""
+    baris = []
+    seen = set()
+    for i, r in enumerate(refs[:12], 1):
+        if not isinstance(r, dict):
+            continue
+        url = (r.get("url") or r.get("link") or r.get("href") or "").strip()
+        title = (r.get("title") or r.get("source") or "").strip()
+        if not url and not title:
+            continue
+        kunci = url or title
+        if kunci in seen:
+            continue
+        seen.add(kunci)
+        if title and url:
+            baris.append("[%d] %s — %s" % (i, title, url))
+        elif url:
+            baris.append("[%d] %s" % (i, url))
+        else:
+            baris.append("[%d] %s" % (i, title))
+    return ("\n\nSources:\n" + "\n".join(baris)) if baris else ""
+
+
+def _susun_turns_classic(turns, allow_vision=True, native_mid_system=False):
     """Ubah daftar `turns` OpenAI-like menjadi `(system_prompt, prompt_array)` natif Classic.
 
     - Memisahkan pesan `system` pembuka ke `systemPrompt`; penanda `system`
       di tengah/ekor (seperti ringkasan compaction / anchor / peta) tetap pada
-      posisinya sebagai konteks `user` agar urutan kronologis & recency terjaga.
+      posisinya sebagai konteks `user` (atau `system` bila `native_mid_system=True`).
     - Menggabungkan pesan berurutan dengan role sama (identik dengan klien web Venice).
     - Menandai `isFile: True` secara selektif hanya pada pesan besar agar pesan
-      `user`/`assistant` normal memakai chat template asli DeepSeek V4.1.
+      `user`/`assistant` normal memakai chat template asli model.
     """
     sys_parts = []
     rest = []
@@ -490,7 +579,10 @@ def _susun_turns_classic(turns):
         content = m.get("content")
         if not isinstance(content, str):
             content = ""
-        imgs = _bersih_b64_gambar(m.get("images") or m.get("imagePath")) if role not in ("system", "assistant") else []
+        imgs = (
+            _bersih_b64_gambar(m.get("images") or m.get("imagePath"))
+            if (allow_vision and role not in ("system", "assistant")) else []
+        )
         if not content.strip() and not imgs:
             continue
         if role == "system" and not mulai_conv:
@@ -505,7 +597,12 @@ def _susun_turns_classic(turns):
 
     conv = []
     for orig_role, content, imgs in rest:
-        role = orig_role if orig_role in ("user", "assistant") else "user"
+        if orig_role in ("user", "assistant"):
+            role = orig_role
+        elif orig_role == "system" and native_mid_system:
+            role = "system"
+        else:
+            role = "user"
         if conv and conv[-1]["role"] == role:
             # Jangan lebur penanda `system` ekor (pengingat tool / padding) ke dalam
             # pesan `user` besar (`isFile`) atau pesan bergambar agar KV-cache utuh!
@@ -561,20 +658,37 @@ def _susun_turns_classic(turns):
 
 
 def _classic_body(prompt, lcc_on=True, opts=None):
-    """Bangun body Classic `/api/inference/chat` (native multi-turn + anti-truncation hingga 1M char)."""
+    """Bangun body Classic `/api/inference/chat` (native multi-turn + multi-model + anti-truncation)."""
     opts = opts if isinstance(opts, dict) else {}
-    reas = _opsi_reasoning(opts)
+    model_id = _opsi_model(opts)
+    spec = MODELS.get(model_id) or MODELS[MODEL]
+    reas = _opsi_reasoning(opts, model_id=model_id)
+    web_on = bool(opts.get("web_search"))
+    web_scrape = (
+        bool(opts["web_scrape"])
+        if isinstance(opts.get("web_scrape"), bool) else web_on
+    )
+    x_on = bool(opts.get("x_search"))
     body = {
-        "modelId": MODEL,
+        "modelId": model_id,
         "requestId": str(uuid.uuid4()),
         "includeVeniceSystemPrompt": False,
-        "webEnabled": False,
-        "webScrapeEnabled": False,
-        "xSearchEnabled": False,
+        "webEnabled": web_on,
+        "webScrapeEnabled": web_scrape,
+        "xSearchEnabled": x_on,
         "reasoning": reas,
     }
-    if reas:
-        body["reasoningEffort"] = _opsi_reasoning_effort(opts)
+    if web_on:
+        wmode = str(opts.get("web_search_mode") or "zdr").strip().lower()
+        body["webSearchProviderMode"] = "anon" if wmode == "anon" else "zdr"
+    if opts.get("strip_thinking") is True:
+        body["stripThinkingResponse"] = True
+    cid_v = opts.get("conversation_id")
+    if isinstance(cid_v, str) and cid_v.strip():
+        body["conversationId"] = cid_v.strip()
+    ctype = opts.get("conversation_type")
+    if ctype in ("text", "code"):
+        body["conversationType"] = ctype
 
     mt = opts.get("max_tokens")
     if isinstance(mt, int) and not isinstance(mt, bool) and mt > 0:
@@ -589,9 +703,14 @@ def _classic_body(prompt, lcc_on=True, opts=None):
     if isinstance(tp, (int, float)) and not isinstance(tp, bool) and 0.0 < float(tp) <= 1.0:
         body["topP"] = float(tp)
 
+    use_prefix = bool(opts.get("reason_toggle_prefix")) and bool(spec.get("reason_toggle"))
     turns = opts.get("turns")
     if isinstance(turns, list) and turns:
-        sys_txt, p_arr = _susun_turns_classic(turns)
+        sys_txt, p_arr = _susun_turns_classic(
+            turns,
+            allow_vision=bool(spec.get("vision", False)),
+            native_mid_system=bool(opts.get("native_mid_system")),
+        )
         if sys_txt:
             if len(sys_txt) <= _SYS_MAX_CHARS:
                 body["systemPrompt"] = sys_txt
@@ -603,6 +722,8 @@ def _classic_body(prompt, lcc_on=True, opts=None):
         body["prompt"] = p_arr
         _selaraskan_body_dead_zone(body)
         _jaga_anggaran_non_file(body)
+        if use_prefix:
+            _terapkan_prefix_toggle(body["prompt"], reas)
         total_len = len(body.get("systemPrompt") or "") + sum(
             len(x.get("content") or "") for x in body["prompt"]
         )
@@ -644,6 +765,8 @@ def _classic_body(prompt, lcc_on=True, opts=None):
 
     _selaraskan_body_dead_zone(body)
     _jaga_anggaran_non_file(body)
+    if use_prefix:
+        _terapkan_prefix_toggle(body["prompt"], reas)
     total_len = len(body.get("systemPrompt") or "") + sum(
         len(x.get("content") or "") for x in body["prompt"]
     )
@@ -718,10 +841,10 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
 
         if (r.status_code == 400
-                and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "reasoningEffort"))
-                and any(w in _err_l(r) for w in ("maxresponsetokens", "temperature", "topp", "sampling", "reasoning"))):
+                and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"))
+                and any(w in _err_l(r) for w in ("maxresponsetokens", "temperature", "topp", "sampling", "reasoning", "stripthinking", "conversationtype"))):
             _tutup_resp(r)
-            for k in ("maxResponseTokens", "temperature", "topP", "reasoningEffort"):
+            for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
@@ -739,9 +862,9 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 # JANGAN racuni `_LCC` secara permanen!
                 body["enableLargeContextChat"] = True
 
-        if r.status_code == 400 and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "reasoningEffort")):
+        if r.status_code == 400 and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType")):
             _tutup_resp(r)
-            for k in ("maxResponseTokens", "temperature", "topP", "reasoningEffort"):
+            for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
@@ -770,6 +893,8 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         cadangan = ""
         jenis = {}
         dalam_think = [False]
+        serving_model = [None]
+        refs = []
 
         def emit(potong):
             nonlocal ans
@@ -780,7 +905,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 on_delta(len(ans) - len(potong), potong)
 
         def proses(ln):
-            """Urai satu baris NDJSON Classic (termasuk `reasoning_content`). Kembalikan True kalau ada kemajuan nyata."""
+            """Urai satu baris NDJSON Classic (`content`/`meta`/`status`/`fallback`). Kembalikan True kalau ada kemajuan nyata."""
             nonlocal cadangan
             try:
                 o = json.loads(ln)
@@ -790,6 +915,25 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 return False
             k = o.get("kind") or "(tanpa kind)"
             jenis[k] = jenis.get(k, 0) + 1
+            if k == "meta":
+                sm = o.get("servingModelId")
+                if isinstance(sm, str) and sm and serving_model[0] != sm:
+                    serving_model[0] = sm
+                    if sm != body.get("modelId"):
+                        print("[worker] FALLBACK model: diminta=%s dilayani=%s"
+                              % (body.get("modelId"), sm),
+                              file=sys.stderr, flush=True)
+                rf = o.get("references")
+                if isinstance(rf, list) and rf:
+                    refs[:] = rf
+                return False
+            if k == "status":
+                # Event progres web-search ("Searching the web..."): JANGAN bocorkan ke cadangan/output.
+                return False
+            if k == "fallback":
+                print("[worker] FALLBACK event: %s" % str(o)[:200],
+                      file=sys.stderr, flush=True)
+                return False
             if k in ("reasoning", "thinking"):
                 potong = ""
                 for fk in ("content", "reasoning_content", "reasoning", "thinking"):
@@ -868,6 +1012,13 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         if dalam_think[0]:
             dalam_think[0] = False
             emit("</think>")
+
+        if (body.get("webEnabled") and refs
+                and (not isinstance(opts, dict) or opts.get("web_citations", True) is not False)
+                and ans.strip()):
+            blok_ref = _format_referensi(refs)
+            if blok_ref:
+                emit(blok_ref)
 
         if not ans.strip() and cadangan.strip():
             ans = cadangan
