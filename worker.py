@@ -10,8 +10,10 @@ Env:
   IDLE   detik menganggur sebelum keluar (default 600)
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -19,7 +21,11 @@ import time
 import uuid
 import zlib
 
-from curl_cffi import requests as cr
+from curl_cffi import CurlError, _wrapper as _cffi_wrap, requests as cr
+from curl_cffi.const import CurlECode
+from curl_cffi.requests.exceptions import RequestException, code2error
+from curl_cffi.requests.models import STREAM_END
+from curl_cffi.requests.utils import NOT_SET, set_curl_options
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mqtt
@@ -107,7 +113,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "26"
+VER_WORKER = "27"
 
 _BUS = [None]
 _KIRIM = []
@@ -119,6 +125,255 @@ H = {"content-type": "application/json",
      "origin": "https://venice.ai",
      "referer": "https://venice.ai/chat/classic",
      "user-agent": UA}
+
+_CFFI_FFI = _cffi_wrap.ffi
+_CFFI_LIB = _cffi_wrap.lib
+_CURLMSG_DONE = 1
+
+
+class _AbortableSession(cr.Session):
+    """Session `curl_cffi==0.17.0` memakai `curl_multi_poll` + `curl_multi_wakeup`
+    sehingga request `stream=True`/`False` bisa dibatalkan dalam <50ms TANPA
+    memblokir di `stream_task.result()` 120s, sekaligus mempertahankan keep-alive."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("use_thread_local_curl", False)
+        super().__init__(**kwargs)
+        self._curlm = _CFFI_LIB.curl_multi_init()
+        self._curlm_lock = threading.Lock()
+        self._multi_idle = threading.Event()
+        self._multi_idle.set()
+        self._closed_ev = threading.Event()
+        self._cancel_ev = None
+
+    @property
+    def executor(self):
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1)
+        return self._executor
+
+    def set_cancel_event(self, ev):
+        with self._curlm_lock:
+            self._cancel_ev = ev
+            cm = self._curlm
+        if ev is not None and ev.is_set() and cm is not None:
+            _CFFI_LIB.curl_multi_wakeup(cm)
+
+    def wakeup(self):
+        with self._curlm_lock:
+            cm = self._curlm
+        if cm is not None:
+            _CFFI_LIB.curl_multi_wakeup(cm)
+
+    def _run_multi(self, c, cancel_ev, quit_now=None):
+        c._ensure_cacert()
+        with self._curlm_lock:
+            cm = self._curlm
+        if cm is None or self._closed_ev.is_set():
+            raise CurlError("curl_multi closed", CurlECode.ABORTED_BY_CALLBACK)
+        self._multi_idle.clear()
+        added = False
+        aborted = False
+        done_code = None
+        try:
+            err = _CFFI_LIB.curl_multi_add_handle(cm, c._curl)
+            if err != 0:
+                raise CurlError("curl_multi_add_handle failed: %s" % err, err)
+            added = True
+            running = _CFFI_FFI.new("int *")
+            numfds = _CFFI_FFI.new("int *")
+            msgs_in_q = _CFFI_FFI.new("int *")
+            while True:
+                if (self._closed_ev.is_set()
+                        or (cancel_ev is not None and cancel_ev.is_set())
+                        or (quit_now is not None and quit_now.is_set())):
+                    aborted = True
+                    break
+                merr = _CFFI_LIB.curl_multi_perform(cm, running)
+                if merr != 0:
+                    raise CurlError("curl_multi_perform failed: %s" % merr, merr)
+                while True:
+                    msg = _CFFI_LIB.curl_multi_info_read(cm, msgs_in_q)
+                    if msg == _CFFI_FFI.NULL:
+                        break
+                    if msg.msg == _CURLMSG_DONE and msg.easy_handle == c._curl:
+                        done_code = int(msg.data.result)
+                if done_code is not None or running[0] == 0:
+                    break
+                if (self._closed_ev.is_set()
+                        or (cancel_ev is not None and cancel_ev.is_set())
+                        or (quit_now is not None and quit_now.is_set())):
+                    aborted = True
+                    break
+                _CFFI_LIB.curl_multi_poll(cm, _CFFI_FFI.NULL, 0, 50, numfds)
+        finally:
+            if added and c._curl is not None:
+                _CFFI_LIB.curl_multi_remove_handle(cm, c._curl)
+            c.clean_handles_and_buffers(True, True)
+            self._multi_idle.set()
+        if aborted:
+            raise CurlError("aborted by cancel event", CurlECode.ABORTED_BY_CALLBACK)
+        cb_exc = c._get_callback_exception()
+        if cb_exc is not None:
+            raise cb_exc
+        if done_code is not None and done_code != 0:
+            c._check_error(done_code, "perform")
+
+    def _request_once(self, method, url, *args, **kwargs):
+        stream = kwargs.get("stream")
+        with self._curlm_lock:
+            cancel_ev = self._cancel_ev
+        if self._closed_ev.is_set() or (cancel_ev is not None and cancel_ev.is_set()):
+            raise RequestException("aborted before request", CurlECode.ABORTED_BY_CALLBACK)
+        if stream:
+            c = self.curl.duphandle()
+            self.curl.reset()
+        else:
+            c = self.curl
+        default_encoding = kwargs.get("default_encoding", "utf-8")
+        discard_cookies = kwargs.get("discard_cookies", False)
+        stream_response = None
+
+        def parse_stream_response():
+            nonlocal stream_response
+            stream_response = self._parse_response(
+                c, buffer, header_buffer, default_encoding, discard_cookies
+            )
+
+        req, buffer, header_buffer, q, header_recved, quit_now = set_curl_options(
+            c,
+            method=method,
+            url=url,
+            params_list=[self.params, kwargs.get("params")],
+            base_url=self.base_url,
+            data=kwargs.get("data"),
+            content=kwargs.get("content"),
+            json=kwargs.get("json"),
+            headers_list=[self.headers, kwargs.get("headers")],
+            cookies_list=[self._cookies, kwargs.get("cookies")],
+            files=kwargs.get("files"),
+            auth=kwargs.get("auth") or self.auth,
+            timeout=self.timeout if kwargs.get("timeout", NOT_SET) is NOT_SET else kwargs.get("timeout"),
+            allow_redirects=self.allow_redirects if kwargs.get("allow_redirects") is None else kwargs.get("allow_redirects"),
+            max_redirects=self.max_redirects if kwargs.get("max_redirects") is None else kwargs.get("max_redirects"),
+            proxies_list=[self.proxies, kwargs.get("proxies")],
+            proxy=kwargs.get("proxy"),
+            proxy_auth=kwargs.get("proxy_auth") or self.proxy_auth,
+            trust_env=self.trust_env,
+            verify_list=[self.verify, kwargs.get("verify")],
+            referer=kwargs.get("referer"),
+            accept_encoding=kwargs.get("accept_encoding", "gzip, deflate, br"),
+            content_callback=kwargs.get("content_callback"),
+            impersonate=kwargs.get("impersonate") or self.impersonate,
+            ja3=kwargs.get("ja3") or self.ja3,
+            akamai=kwargs.get("akamai") or self.akamai,
+            perk=kwargs.get("perk") or self.perk,
+            extra_fp=kwargs.get("extra_fp") or self.extra_fp,
+            default_headers=self.default_headers if kwargs.get("default_headers") is None else kwargs.get("default_headers"),
+            quote=kwargs.get("quote", ""),
+            http_version=kwargs.get("http_version") or self.http_version,
+            interface=kwargs.get("interface") or self.interface,
+            dns=kwargs.get("dns") or self.dns,
+            doh_url=kwargs.get("doh_url") or self.doh_url,
+            stream=stream,
+            stream_response_callback=parse_stream_response if stream else None,
+            max_recv_speed=kwargs.get("max_recv_speed", 0),
+            multipart=kwargs.get("multipart"),
+            cert=kwargs.get("cert") or self.cert,
+            curl_options=self.curl_options,
+            queue_class=queue.Queue,
+            event_class=threading.Event,
+        )
+        if stream:
+            def perform():
+                try:
+                    self._run_multi(c, cancel_ev, quit_now=quit_now)
+                except CurlError as e:
+                    rsp_e = self._parse_response(
+                        c, buffer, header_buffer, default_encoding, discard_cookies
+                    )
+                    rsp_e.request = req
+                    error = code2error(e.code, str(e))
+                    q.put_nowait(error(str(e), e.code, rsp_e))
+                finally:
+                    try:
+                        if stream_response is None:
+                            parse_stream_response()
+                    finally:
+                        header_recved.set()
+                        q.put(STREAM_END)
+
+            stream_task = self.executor.submit(perform)
+            header_recved.wait()
+            if stream_response is None:
+                try:
+                    stream_task.result()
+                finally:
+                    c.close()
+            rsp = stream_response
+            first = None
+            with q.mutex:
+                if q.queue:
+                    first = q.queue[0]
+            if isinstance(first, RequestException):
+                if quit_now:
+                    quit_now.set()
+                self.wakeup()
+                stream_task.result()
+                c.close()
+                raise first
+            rsp.request = req
+            rsp.stream_task = stream_task
+            rsp.quit_now = quit_now
+            rsp.queue = q
+
+            def _abort():
+                if quit_now is not None:
+                    quit_now.set()
+                self.wakeup()
+
+            rsp._abort_fn = _abort
+            if self.raise_for_status:
+                rsp.raise_for_status()
+            return rsp
+        try:
+            self._run_multi(c, cancel_ev)
+        except CurlError as e:
+            rsp_e = self._parse_response(
+                c, buffer, header_buffer, default_encoding, discard_cookies
+            )
+            rsp_e.request = req
+            error = code2error(e.code, str(e))
+            raise error(str(e), e.code, rsp_e) from e
+        else:
+            rsp = self._parse_response(
+                c, buffer, header_buffer, default_encoding, discard_cookies
+            )
+            rsp.request = req
+            if self.raise_for_status:
+                rsp.raise_for_status()
+            return rsp
+        finally:
+            c.reset()
+
+    def close(self):
+        self._closed_ev.set()
+        self.wakeup()
+        self._multi_idle.wait(1.0)
+        with self._curlm_lock:
+            cm = self._curlm
+            self._curlm = None
+        if cm is not None:
+            _CFFI_LIB.curl_multi_cleanup(cm)
+        ex = self._executor
+        self._executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
+        super().close()
+
 
 # Sesi HTTP per-thread + idle keep-alive pool agar giliran berurutan di worker
 # sticky memakai ulang koneksi HTTP/2 + TLS ke edge Venice yang sama, sementara
@@ -138,26 +393,32 @@ def _session():
         with _SESI_LOCK:
             s = _SESI_IDLE.pop() if _SESI_IDLE else None
         if s is None:
-            s = cr.Session(impersonate="chrome")
+            s = _AbortableSession(impersonate="chrome")
             s.headers.update({"user-agent": UA})
         _SESI.s = s
     return s
 
 
-def _rilis_sesi():
-    """Kembalikan sesi thread yang selesai ke pool idle keep-alive secara aman."""
+def _rilis_sesi(rusak=False):
+    """Kembalikan sesi thread yang selesai ke pool idle keep-alive (atau tutup bila rusak/batal)."""
     if S is not None:
         return
     s = getattr(_SESI, "s", None)
     if s is None:
         return
     _SESI.s = None
-    buang = False
-    with _SESI_LOCK:
-        if len(_SESI_IDLE) < _SESI_IDLE_MAKS:
-            _SESI_IDLE.append(s)
-        else:
-            buang = True
+    if hasattr(s, "set_cancel_event"):
+        try:
+            s.set_cancel_event(None)
+        except Exception:
+            pass
+    buang = bool(rusak)
+    if not buang:
+        with _SESI_LOCK:
+            if len(_SESI_IDLE) < _SESI_IDLE_MAKS:
+                _SESI_IDLE.append(s)
+            else:
+                buang = True
     if buang:
         try:
             s.close()
@@ -517,8 +778,6 @@ def _opsi_reasoning(opts=None, model_id=MODEL):
     v = os.environ.get("VENICE_REASONING", "1").strip().lower()
     if v in ("0", "false", "no", "off"):
         return False
-    if v in ("1", "true", "ya", "yes", "on"):
-        return True
     return True
 
 
@@ -797,12 +1056,83 @@ def _classic_body(prompt, lcc_on=True, opts=None):
     return body
 
 
-def _tutup_resp(r):
-    if r is not None:
+def _batal_resp(r):
+    """Batalkan stream aktif secara non-blocking lewat `curl_multi_wakeup`."""
+    if r is None:
+        return
+    fn = getattr(r, "_abort_fn", None)
+    if callable(fn):
         try:
-            r.close()
+            fn()
+            return
         except Exception:
             pass
+    qn = getattr(r, "quit_now", None)
+    if qn is not None:
+        try:
+            qn.set()
+        except Exception:
+            pass
+
+
+def _tutup_resp(r):
+    if r is None:
+        return
+    _batal_resp(r)
+    fn = getattr(r, "_abort_fn", None)
+    st = getattr(r, "stream_task", None)
+    if not callable(fn) and st is not None and not st.done():
+        # Fallback aman bila respons bukan dari `_AbortableSession`: jangan blokir thread utama!
+        def _bg():
+            try:
+                r.close()
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
+        return
+    try:
+        r.close()
+    except Exception:
+        pass
+
+
+def _baca_body_err(resp, max_bytes=8192):
+    """Baca & cache body error (termasuk respons `curl_cffi` `stream=True` yang `r.text == ""`)."""
+    if resp is None:
+        return ""
+    cached = getattr(resp, "_venice_err_body", None)
+    if cached is not None:
+        return cached
+    teks = ""
+    buf = bytearray()
+    try:
+        raw = getattr(resp, "content", None)
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            teks = bytes(raw[:max_bytes]).decode("utf-8", "replace")
+        else:
+            t = getattr(resp, "text", None)
+            if isinstance(t, str) and t:
+                teks = t[:max_bytes]
+            elif callable(getattr(resp, "iter_content", None)):
+                for ch in resp.iter_content():
+                    if not ch:
+                        continue
+                    if isinstance(ch, str):
+                        ch = ch.encode("utf-8", "replace")
+                    sisa = max_bytes - len(buf)
+                    if sisa <= 0:
+                        break
+                    buf.extend(ch[:sisa])
+                    if len(buf) >= max_bytes:
+                        break
+                teks = bytes(buf).decode("utf-8", "replace")
+    except Exception:
+        teks = bytes(buf).decode("utf-8", "replace") if buf else ""
+    try:
+        setattr(resp, "_venice_err_body", teks)
+    except Exception:
+        pass
+    return teks
 
 
 def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
@@ -829,28 +1159,51 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             pass
 
     def _err_l(resp):
-        try:
-            return (resp.text or "").lower()
-        except Exception:
-            return ""
+        return _baca_body_err(resp).lower()
 
-    r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+    cancel_ev = threading.Event()
+    if stop_check and stop_check():
+        return "", 499, 0, "dibatalkan pengelola"
+    if hasattr(sesi, "set_cancel_event"):
+        sesi.set_cancel_event(cancel_ev)
+
+    r_box = [None]
+    selesai_ask = threading.Event()
+    if stop_check:
+        def _pantau_batal():
+            while not selesai_ask.wait(0.05):
+                try:
+                    if stop_check():
+                        cancel_ev.set()
+                        if hasattr(sesi, "wakeup"):
+                            sesi.wakeup()
+                        _batal_resp(r_box[0])
+                        return
+                except Exception:
+                    return
+        threading.Thread(target=_pantau_batal, daemon=True).start()
+
+    sesi_rusak = False
+    r = None
     try:
+        r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+        r_box[0] = r
         # Pemulihan otomatis HTTP 413 (`USER_PROMPT_TOO_LONG` pada tier gratis ~25k tok/single-turn):
         # pecah systemPrompt > 28k & naikkan pesan user besar ke `isFile: True` + penutup pendek.
         for tahap_413 in (1, 2):
-            if r.status_code != 413:
+            if r.status_code != 413 or cancel_ev.is_set():
                 break
             if not _mitigasi_413(body, tahap_413, lcc_on=lcc_on):
                 continue
             _tutup_resp(r)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r_box[0] = r
 
         # Urutan fallback HTTP 400 aman: systemPrompt > 32k DULU sebelum LCC,
         # lalu sampling bila disebut error, lalu LCC (hanya matikan _LCC jika
         # melepasnya benar-benar menyembuhkan 400!), lalu sampling umum.
-        if r.status_code == 400 and len(body.get("systemPrompt") or "") > 32000:
+        if r.status_code == 400 and not cancel_ev.is_set() and len(body.get("systemPrompt") or "") > 32000:
             _tutup_resp(r)
             sp = body.get("systemPrompt") or ""
             # Pertahankan 28k karakter pertama tetap di `systemPrompt` berotoritas tinggi;
@@ -861,8 +1214,9 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 body["prompt"] = [{"role": "user", "content": sisa_sp, "isFile": True}] + list(body.get("prompt") or [])
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r_box[0] = r
 
-        if (r.status_code == 400
+        if (r.status_code == 400 and not cancel_ev.is_set()
                 and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"))
                 and any(w in _err_l(r) for w in ("maxresponsetokens", "temperature", "topp", "sampling", "reasoning", "stripthinking", "conversationtype"))):
             _tutup_resp(r)
@@ -870,12 +1224,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 body.pop(k, None)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r_box[0] = r
 
-        if r.status_code == 400 and body.get("enableLargeContextChat"):
+        if r.status_code == 400 and not cancel_ev.is_set() and body.get("enableLargeContextChat"):
             _tutup_resp(r)
             body.pop("enableLargeContextChat", None)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r_box[0] = r
             if r.status_code == 200:
                 with _LCC_LOCK:
                     _LCC[0] = False
@@ -884,14 +1240,15 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 # JANGAN racuni `_LCC` secara permanen!
                 body["enableLargeContextChat"] = True
 
-        if r.status_code == 400 and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType")):
+        if r.status_code == 400 and not cancel_ev.is_set() and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType")):
             _tutup_resp(r)
             for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
             r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r_box[0] = r
 
-        if r.status_code in (401, 403):
+        if r.status_code in (401, 403) and not cancel_ev.is_set():
             try:
                 tok_baru = TOK.get(paksa=True)
             except Exception:
@@ -903,11 +1260,12 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 hdr["x-venice-client-attestation"] = tok_baru
                 r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT,
                               stream=True)
+                r_box[0] = r
+        if cancel_ev.is_set() or (stop_check and stop_check()):
+            sesi_rusak = True
+            return "", 499, 0, "dibatalkan pengelola"
         if r.status_code != 200:
-            try:
-                err = (r.text or "")[:300].replace("\n", " ")
-            except Exception:
-                err = ""
+            err = _baca_body_err(r)[:300].replace("\n", " ")
             return "", r.status_code, r.headers.get("x-ratelimit-remaining"), \
                 err or ("HTTP %s tanpa body" % r.status_code)
 
@@ -964,7 +1322,6 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                         potong = fv
                         break
                 if potong:
-                    cadangan += potong
                     if not dalam_think[0]:
                         dalam_think[0] = True
                         emit("<think>")
@@ -979,7 +1336,6 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                     potong = ""
                 maju = False
                 if isinstance(rc, str) and rc:
-                    cadangan += rc
                     if not dalam_think[0]:
                         dalam_think[0] = True
                         emit("<think>")
@@ -1001,21 +1357,10 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 cadangan += potong
             return False
 
-        selesai_stream = threading.Event()
-        if stop_check:
-            def _pantau_batal():
-                while not selesai_stream.wait(0.25):
-                    try:
-                        if stop_check():
-                            _tutup_resp(r)
-                            return
-                    except Exception:
-                        return
-            threading.Thread(target=_pantau_batal, daemon=True).start()
-
         try:
             for ln in r.iter_lines():
-                if stop_check and stop_check():
+                if cancel_ev.is_set() or (stop_check and stop_check()):
+                    sesi_rusak = True
                     return "", 499, 0, "dibatalkan pengelola"
                 if isinstance(ln, bytes):
                     ln = ln.decode("utf-8", "replace")
@@ -1025,11 +1370,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 if teks_datang and on_maju:
                     on_maju(len(ln))
         except Exception:
-            if stop_check and stop_check():
+            sesi_rusak = True
+            if cancel_ev.is_set() or (stop_check and stop_check()):
                 return "", 499, 0, "dibatalkan pengelola"
             raise
-        finally:
-            selesai_stream.set()
+
+        if cancel_ev.is_set() or (stop_check and stop_check()):
+            sesi_rusak = True
+            return "", 499, 0, "dibatalkan pengelola"
 
         if dalam_think[0]:
             dalam_think[0] = False
@@ -1045,33 +1393,29 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         if not ans.strip() and cadangan.strip():
             ans = cadangan
 
-        if r.status_code == 200 and not ans.strip():
+        if not ans.strip():
             err = ("kosong; jenis=%s contoh=%s"
                    % ({k: v for k, v in list(jenis.items())[:6]},
                       cadangan[:120]))[:300]
-        elif r.status_code == 200:
-            err = ""
         else:
-            err = "HTTP %s" % r.status_code
+            err = ""
         return ans.strip(), r.status_code, \
             r.headers.get("x-ratelimit-remaining"), err
+    except Exception:
+        sesi_rusak = True
+        if cancel_ev.is_set() or (stop_check and stop_check()):
+            return "", 499, 0, "dibatalkan pengelola"
+        raise
     finally:
+        selesai_ask.set()
         _tutup_resp(r)
-
-
-def ask_ulang(prompt, coba=2, on_delta=None, on_maju=None, stop_check=None, opts=None):
-    """`ask` dengan percobaan ulang kalau balasannya kosong."""
-    ans, status, rem, err = ask(prompt, on_delta=on_delta,
-                                on_maju=on_maju, stop_check=stop_check, opts=opts)
-    for _ in range(coba):
-        if ans or status != 200 or (stop_check and stop_check()):
-            break
-        time.sleep(0.4)
-        if on_delta:
-            on_delta(-1, "")
-        ans, status, rem, err = ask(prompt, on_delta=on_delta,
-                                    on_maju=on_maju, stop_check=stop_check, opts=opts)
-    return ans, status, rem, err
+        if hasattr(sesi, "set_cancel_event"):
+            try:
+                sesi.set_cancel_event(None)
+            except Exception:
+                pass
+        if sesi_rusak:
+            _rilis_sesi(rusak=True)
 
 
 def listen(stop, on_msg, topic=None):
@@ -1155,7 +1499,7 @@ class WorkerRuntime:
         else:
             self._pub = lambda t, pl, penting=False: publish(
                 t, pl, penting=penting, bus_key=self.bus_key)
-        self._ask = ask_fn or ask_ulang
+        self._ask = ask_fn or ask
 
         self.stop = threading.Event()
         self.draining = threading.Event()

@@ -20,23 +20,36 @@ jobs:
   relay:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
     steps:
       - name: siapkan dependensi
-        run: pip install --quiet curl_cffi
+        run: pip install --quiet curl_cffi==0.17.0
       - name: jalankan
         env:
           TOPIC: ${{ inputs.topic }}
           POOL: ${{ inputs.pool }}
           IDLE: ${{ inputs.idle }}
+          BUS_KEY: ${{ secrets.VENICE_BUS_KEY }}
+          MQTT_HOST: ${{ secrets.VENICE_MQTT_HOST }}
+          MQTT_PORT: ${{ secrets.VENICE_MQTT_PORT }}
+          MQTT_TLS: ${{ secrets.VENICE_MQTT_TLS }}
+          MQTT_USER: ${{ secrets.VENICE_MQTT_USER }}
+          MQTT_PASS: ${{ secrets.VENICE_MQTT_PASS }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Nama repo diambil dari konteks, bukan ditulis di sini: kalau repo
-          # diganti nama, workflow ini tidak perlu diubah.
-          #
-          # Pakai commit SHA eksplisit (${{ github.sha }}), BUKAN `/main?rev=...`:
-          # CDN raw.githubusercontent.com mengabaikan query string dan meng-cache
-          # `/main` hingga ~5 menit setelah push, sehingga worker baru bisa menarik
-          # versi lama. SHA bersifat immutable dan langsung segar saat push.
-          B="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}"
-          curl -sS -m 30 -o /tmp/worker.py "$B/worker.py"
-          curl -sS -m 30 -o /tmp/mqtt.py "$B/mqtt.py"
+          # Nama repo & SHA diambil dari konteks immutable (${{ github.sha }}).
+          # Memakai GitHub REST API (`application/vnd.github.raw+json`) karena
+          # `raw.githubusercontent.com` kerap menolak GITHUB_TOKEN (404) pada repo privat.
+          API="https://api.github.com/repos/${{ github.repository }}/contents"
+          curl -fsS --retry 3 --retry-delay 2 -m 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o /tmp/worker.py "$API/worker.py?ref=${{ github.sha }}"
+          curl -fsS --retry 3 --retry-delay 2 -m 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o /tmp/mqtt.py "$API/mqtt.py?ref=${{ github.sha }}"
           python3 /tmp/worker.py

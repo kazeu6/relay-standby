@@ -28,8 +28,33 @@ MAX_PACKET_SIZE = 16 * 1024 * 1024
 
 
 # ------------------------------------------------ autentikasi & enkripsi frame
+_XOR_CHUNK = 262144  # 256 KiB per chunk (cepat & hemat RAM untuk big-int XOR)
+
+
+def _xor_bytes(data, ks):
+    """XOR dua bytes-like sama panjang secara cepat (stdlib murni, chunked)."""
+    n = len(data)
+    if n == 0:
+        return b""
+    if n <= _XOR_CHUNK:
+        return (int.from_bytes(data, "little") ^ int.from_bytes(ks, "little")).to_bytes(n, "little")
+    mv_d = memoryview(data)
+    mv_k = memoryview(ks)
+    out = bytearray(n)
+    mv_o = memoryview(out)
+    for i in range(0, n, _XOR_CHUNK):
+        end = i + _XOR_CHUNK
+        if end > n:
+            end = n
+        ln = end - i
+        mv_o[i:end] = (
+            int.from_bytes(mv_d[i:end], "little") ^ int.from_bytes(mv_k[i:end], "little")
+        ).to_bytes(ln, "little")
+    return bytes(out)
+
+
 def _stream_xor(key_b, nonce, data):
-    """Stream cipher CTR berbasis HMAC-SHA256 + SHA-256 (stdlib murni)."""
+    """Stream cipher v1 CTR berbasis HMAC-SHA256 + SHA-256 (kompatibilitas mundur)."""
     if not data:
         return b""
     enc_key = hmac.new(key_b, b"venice-enc-v1:" + nonce, hashlib.sha256).digest()
@@ -39,8 +64,26 @@ def _stream_xor(key_b, nonce, data):
         hashlib.sha256(enc_key + struct.pack("!Q", i)).digest()
         for i in range(blocks)
     )[:n]
-    x = int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")
-    return x.to_bytes(n, "big")
+    return _xor_bytes(data, ks)
+
+
+def _stream_xor_v2(key_b, nonce, data):
+    """Stream cipher v2 berbasis HMAC-SHA256 + SHAKE-256 XOF (1 panggilan C OpenSSL, stdlib murni)."""
+    if not data:
+        return b""
+    enc_key = hmac.new(key_b, b"venice-enc-v2:" + nonce, hashlib.sha256).digest()
+    ks = hashlib.shake_256(enc_key).digest(len(data))
+    return _xor_bytes(data, ks)
+
+
+def _hitung_mac(key_b, ver, nonce, topic, ts_ms, ct):
+    mac_key = hmac.new(key_b, ("venice-mac-%s:" % ver).encode("ascii") + nonce, hashlib.sha256).digest()
+    aad = ("%s|%s|%d|" % (ver, topic or "", int(ts_ms))).encode("utf-8")
+    h = hmac.new(mac_key, aad, hashlib.sha256)
+    h.update(nonce)
+    h.update(b"|")
+    h.update(ct)
+    return h.digest()
 
 
 class ReplayGuard:
@@ -82,12 +125,10 @@ def seal_frame(key, topic, payload):
         pt = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     nonce = secrets.token_bytes(16)
     ts_ms = int(time.time() * 1000)
-    ct = _stream_xor(key_b, nonce, pt)
-    mac_key = hmac.new(key_b, b"venice-mac-v1:" + nonce, hashlib.sha256).digest()
-    aad = ("v1|%s|%d|" % (topic or "", ts_ms)).encode("utf-8")
-    tag = hmac.new(mac_key, aad + nonce + b"|" + ct, hashlib.sha256).digest()
+    ct = _stream_xor_v2(key_b, nonce, pt)
+    tag = _hitung_mac(key_b, "v2", nonce, topic, ts_ms, ct)
     return json.dumps({
-        "enc": "v1",
+        "enc": "v2",
         "n": base64.b64encode(nonce).decode("ascii"),
         "ts": ts_ms,
         "ct": base64.b64encode(ct).decode("ascii"),
@@ -96,7 +137,7 @@ def seal_frame(key, topic, payload):
 
 
 def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
-    """Verifikasi HMAC + kesegaran timestamp + anti-replay, lalu dekripsi frame."""
+    """Verifikasi HMAC + kesegaran timestamp + anti-replay, lalu dekripsi frame (v2 & v1)."""
     key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
     if isinstance(raw_msg, bytes):
         raw_msg = raw_msg.decode("utf-8", "replace")
@@ -104,8 +145,9 @@ def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
         env = json.loads(raw_msg)
     except Exception:
         raise ValueError("frame MQTT bukan JSON valid")
-    if not isinstance(env, dict) or env.get("enc") != "v1":
-        raise ValueError("frame MQTT tidak terenkripsi (wajib enc=v1)")
+    ver = env.get("enc") if isinstance(env, dict) else None
+    if ver not in ("v1", "v2"):
+        raise ValueError("frame MQTT tidak terenkripsi (wajib enc=v1/v2)")
     ts_ms = env.get("ts")
     if isinstance(ts_ms, bool) or not isinstance(ts_ms, (int, float)) or not math.isfinite(float(ts_ms)):
         raise ValueError("timestamp frame tidak valid")
@@ -119,14 +161,12 @@ def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
         raise ValueError("encoding amplop frame rusak")
     if len(nonce) != 16 or len(tag) != 32:
         raise ValueError("panjang nonce/mac frame tidak valid")
-    mac_key = hmac.new(key_b, b"venice-mac-v1:" + nonce, hashlib.sha256).digest()
-    aad = ("v1|%s|%d|" % (topic or "", int(ts_ms))).encode("utf-8")
-    expected = hmac.new(mac_key, aad + nonce + b"|" + ct, hashlib.sha256).digest()
+    expected = _hitung_mac(key_b, ver, nonce, topic, ts_ms, ct)
     if not hmac.compare_digest(expected, tag):
         raise ValueError("tanda tangan HMAC frame tidak cocok")
     if replay_guard is not None and not replay_guard.check_and_add(nonce):
         raise ValueError("frame MQTT replay terdeteksi")
-    pt = _stream_xor(key_b, nonce, ct)
+    pt = _stream_xor_v2(key_b, nonce, ct) if ver == "v2" else _stream_xor(key_b, nonce, ct)
     return pt.decode("utf-8")
 
 
@@ -170,14 +210,70 @@ class Client:
         self.on_message = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._sel_lock = threading.Lock()
+        self._sel = None
+        self._sel_sock = None
         self.connected = False
-        self._buf = b""
+        self._buf_ba = bytearray()
+        self._buf_off = 0
         self._pkt_id = 0
         self._loop_started = False
         self._subacks = {}       # pkt_id -> Event
         self._suback_rc = {}     # pkt_id -> return code byte
         self._ping_timeout = (float(ping_timeout) if ping_timeout is not None
                               else min(15.0, max(5.0, float(keepalive) * 0.4)))
+
+    def _buf_len(self):
+        return len(self._buf_ba) - self._buf_off
+
+    def _buf_compact(self):
+        if self._buf_off >= len(self._buf_ba):
+            self._buf_ba.clear()
+            self._buf_off = 0
+        elif self._buf_off >= 65536 and self._buf_off * 2 >= len(self._buf_ba):
+            del self._buf_ba[:self._buf_off]
+            self._buf_off = 0
+
+    def _close_selector(self):
+        with self._sel_lock:
+            sel = self._sel
+            reg = self._sel_sock
+            self._sel = None
+            self._sel_sock = None
+        if sel is not None:
+            if reg is not None:
+                try:
+                    sel.unregister(reg)
+                except Exception:
+                    pass
+            try:
+                sel.close()
+            except Exception:
+                pass
+
+    def _get_selector(self, s):
+        with self._sel_lock:
+            if self._stop.is_set():
+                raise ConnectionError("MQTT dihentikan")
+            if self._sel is None:
+                self._sel = selectors.DefaultSelector()
+                self._sel_sock = None
+            if self._sel_sock is not s:
+                if self._sel_sock is not None:
+                    try:
+                        self._sel.unregister(self._sel_sock)
+                    except Exception:
+                        pass
+                    self._sel_sock = None
+                self._sel.register(s, selectors.EVENT_READ)
+                self._sel_sock = s
+            return self._sel
+
+    def __del__(self):
+        try:
+            self._close_selector()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- koneksi
     def connect(self, timeout=15):
@@ -193,8 +289,10 @@ class Client:
                 s = ssl.create_default_context().wrap_socket(
                     s, server_hostname=self.host)
                 s.settimeout(timeout)
+            self._close_selector()
             self.sock = s
-            self._buf = b""
+            self._buf_ba.clear()
+            self._buf_off = 0
             self._stop.clear()
             with self._lock:
                 self._loop_started = False
@@ -220,6 +318,7 @@ class Client:
         except Exception:
             self.connected = False
             self.sock = None
+            self._close_selector()
             try:
                 s.close()
             except Exception:
@@ -229,7 +328,7 @@ class Client:
     def _recv_exact(self, n, timeout=None):
         """Ambil tepat `n` byte; sisa yang berlebih disimpan di penyangga."""
         deadline = (time.monotonic() + timeout) if timeout is not None else None
-        while len(self._buf) < n:
+        while self._buf_len() < n:
             if deadline is not None:
                 sisa = deadline - time.monotonic()
                 if sisa <= 0:
@@ -241,20 +340,25 @@ class Client:
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise ConnectionError("koneksi MQTT ditutup")
-            self._buf += chunk
-            if len(self._buf) > MAX_PACKET_SIZE + 16:
+            self._buf_ba.extend(chunk)
+            if self._buf_len() > MAX_PACKET_SIZE + 16:
                 raise ConnectionError("penyangga MQTT melebihi batas")
-        out, self._buf = self._buf[:n], self._buf[n:]
+        start = self._buf_off
+        out = bytes(self._buf_ba[start:start + n])
+        self._buf_off = start + n
+        self._buf_compact()
         return out
 
     def _parse(self):
         """Urai satu paket dari penyangga TANPA memotongnya kalau belum utuh."""
-        b = self._buf
-        if len(b) < 2:
+        b = self._buf_ba
+        off = self._buf_off
+        end_buf = len(b)
+        if end_buf - off < 2:
             return None
-        mult, val, i = 1, 0, 1
+        mult, val, i = 1, 0, off + 1
         while True:
-            if i >= len(b):
+            if i >= end_buf:
                 return None
             d = b[i]
             i += 1
@@ -267,77 +371,61 @@ class Client:
         if val > MAX_PACKET_SIZE:
             raise ConnectionError("paket MQTT terlalu besar: %d byte" % val)
         total = i + val
-        if len(b) < total:
+        if end_buf < total:
             return None
-        b1 = b[0]
-        body = b[i:total]
-        self._buf = b[total:]
+        b1 = b[off]
+        body = bytes(b[i:total])
+        self._buf_off = total
+        self._buf_compact()
         return b1 >> 4, b1 & 0x0F, body
 
     def _read_packet(self, timeout=2.0):
         """Tunggu sampai satu paket utuh tanpa memblokir `publish()` pada SSLSocket.
 
-        Pada CPython/OpenSSL, `SSLSocket.recv()` dan `SSLSocket.sendall()` tidak
-        aman/saling mengunci bila berjalan serentak dari dua thread. Memakai
-        `selectors.DefaultSelector()` di luar `_lock` (bebas limit 1024 FD
-        `select.select()`) lalu membaca singkat di dalam `_lock` guna menjaga
-        mutual exclusion OpenSSL.
+        Memakai satu `selectors.DefaultSelector()` persisten per siklus hidup socket
+        di luar `_lock` (nol FD churn epoll, bebas limit 1024 FD `select.select()`),
+        serta buffer `bytearray` + kursor offset O(N).
         """
         p = self._parse()
         if p is not None:
             return p
         deadline = time.monotonic() + max(0.05, float(timeout))
-        sel = selectors.DefaultSelector()
-        reg_sock = None
-        try:
-            while p is None:
-                if self._stop.is_set():
-                    raise ConnectionError("MQTT dihentikan")
-                with self._lock:
-                    s = self.sock
-                    if s is None or not self.connected:
-                        raise ConnectionError("koneksi MQTT ditutup")
-                    has_pending = getattr(s, "pending", lambda: 0)() > 0
-                if not has_pending:
-                    sisa = deadline - time.monotonic()
-                    if sisa <= 0:
-                        raise socket.timeout("belum ada paket MQTT")
-                    try:
-                        if reg_sock is not s:
-                            if reg_sock is not None:
-                                try:
-                                    sel.unregister(reg_sock)
-                                except Exception:
-                                    pass
-                            sel.register(s, selectors.EVENT_READ)
-                            reg_sock = s
-                        ready = sel.select(min(0.05, sisa))
-                    except (OSError, ValueError):
-                        raise ConnectionError("socket MQTT ditutup")
-                    if not ready:
-                        continue
-                with self._lock:
-                    s = self.sock
-                    if s is None or not self.connected:
-                        raise ConnectionError("koneksi MQTT ditutup")
-                    try:
-                        s.settimeout(0.25)
-                        chunk = s.recv(65536)
-                    except (socket.timeout, ssl.SSLWantReadError,
-                            ssl.SSLWantWriteError, BlockingIOError):
-                        continue
-                if not chunk:
+        while p is None:
+            if self._stop.is_set():
+                raise ConnectionError("MQTT dihentikan")
+            with self._lock:
+                s = self.sock
+                if s is None or not self.connected:
                     raise ConnectionError("koneksi MQTT ditutup")
-                self._buf += chunk
-                if len(self._buf) > MAX_PACKET_SIZE + 16:
-                    raise ConnectionError("penyangga MQTT melebihi batas")
-                p = self._parse()
-            return p
-        finally:
-            try:
-                sel.close()
-            except Exception:
-                pass
+                has_pending = getattr(s, "pending", lambda: 0)() > 0
+            if not has_pending:
+                sisa = deadline - time.monotonic()
+                if sisa <= 0:
+                    raise socket.timeout("belum ada paket MQTT")
+                try:
+                    sel = self._get_selector(s)
+                    ready = sel.select(min(0.05, sisa))
+                except (OSError, ValueError):
+                    raise ConnectionError("socket MQTT ditutup")
+                if not ready:
+                    continue
+            with self._lock:
+                s = self.sock
+                if s is None or not self.connected:
+                    raise ConnectionError("koneksi MQTT ditutup")
+                try:
+                    s.settimeout(0.25)
+                    chunk = s.recv(65536)
+                except (socket.timeout, ssl.SSLWantReadError,
+                        ssl.SSLWantWriteError, BlockingIOError):
+                    continue
+            if not chunk:
+                raise ConnectionError("koneksi MQTT ditutup")
+            self._buf_ba.extend(chunk)
+            if self._buf_len() > MAX_PACKET_SIZE + 16:
+                raise ConnectionError("penyangga MQTT melebihi batas")
+            p = self._parse()
+        return p
 
     def _dispatch_publish(self, flags, body):
         if len(body) < 2:
@@ -453,6 +541,7 @@ class Client:
                     s.close()
                 except Exception:
                     pass
+        self._close_selector()
         for ev in evs:
             ev.set()
 
@@ -492,12 +581,8 @@ class Client:
                 with self._lock:
                     self._suback_rc[rpid] = rc
                     ev = self._subacks.get(rpid)
-                    if ev is not None:
-                        self._suback_rc[rpid] = rc
                 if ev:
                     ev.set()
-            elif ptype == CONNACK:
-                pass
 
             now = time.monotonic()
             if awaiting_pingresp and (now - ping_sent_at >= self._ping_timeout):
