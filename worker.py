@@ -113,7 +113,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "27"
+VER_WORKER = "28"
 
 _BUS = [None]
 _KIRIM = []
@@ -565,11 +565,49 @@ _SEP_PERCAKAPAN = "\n\n===== PERCAKAPAN =====\n\n"
 _DEAD_ZONE_MIN = 68000
 _DEAD_ZONE_MAX = 85500
 _SAFE_PAD_TARGET = 87000
-_PAD_BLOCK = "<!-- [system-specification-rfc9000-flow-control-alignment-block] -->\n"
-_TUTUP_ISFILE = (
-    "Lanjutkan percakapan di atas dan balas langsung sebagai "
-    "Assistant sesuai instruksi sistem."
-)
+_PAD_BLOCK = "<!-- [proxy-padding-ignore] ........................................ -->\n"
+_TUTUP_ISFILE = "Continue based on the context above and respond directly as Assistant."
+
+
+def _pecah_system_prompt(sp, keep=_SYS_SPLIT_KEEP):
+    """Pecah `systemPrompt` > `keep` tanpa memutus instruksi format tool atau tengah baris."""
+    if not isinstance(sp, str) or len(sp) <= keep:
+        return (sp or ""), ""
+    idx_open = sp.find("<available_tools>")
+    idx_close = sp.find("</available_tools>", idx_open) if idx_open >= 0 else -1
+    if idx_open >= 0 and idx_close > idx_open:
+        head = sp[:idx_open]
+        body_t = sp[idx_open + len("<available_tools>"):idx_close]
+        tail = sp[idx_close + len("</available_tools>"):]
+        overhead = len(head) + len("<available_tools>\n\n</available_tools>") + len(tail)
+        if overhead + 128 < keep:
+            avail = keep - overhead
+            lines = [ln for ln in body_t.splitlines() if ln]
+            kept, overflow = [], []
+            used = 0
+            penuh = False
+            for ln in lines:
+                tambah = len(ln) + (1 if kept else 0)
+                if not penuh and used + tambah <= avail:
+                    kept.append(ln)
+                    used += tambah
+                else:
+                    penuh = True
+                    overflow.append(ln)
+            if kept and overflow:
+                sys_kept = (
+                    head + "<available_tools>\n"
+                    + "\n".join(kept) + "\n</available_tools>" + tail
+                )
+                sisa = (
+                    "<available_tools_continued>\n"
+                    + "\n".join(overflow)
+                    + "\n</available_tools_continued>"
+                )
+                return sys_kept, sisa
+    nl = sp.rfind("\n", 0, keep)
+    cut = nl if nl >= keep // 2 else keep
+    return sp[:cut], sp[cut:].strip()
 _DATA_PREFIX_RE = re.compile(r"^\s*data:[^;]+;base64,", re.I)
 _MAX_IMAGES = 10
 
@@ -727,8 +765,8 @@ def _mitigasi_413(body, tahap, lcc_on=True):
 
     if tahap == 1:
         if len(sp) > _SYS_SPLIT_KEEP:
-            body["systemPrompt"] = sp[:_SYS_SPLIT_KEEP]
-            sisa_sp = sp[_SYS_SPLIT_KEEP:].strip()
+            kept_sp, sisa_sp = _pecah_system_prompt(sp, _SYS_SPLIT_KEEP)
+            body["systemPrompt"] = kept_sp
             if sisa_sp:
                 p_arr.insert(0, {"role": "user", "content": sisa_sp, "isFile": True})
             berubah = True
@@ -996,8 +1034,8 @@ def _classic_body(prompt, lcc_on=True, opts=None):
             if len(sys_txt) <= _SYS_MAX_CHARS:
                 body["systemPrompt"] = sys_txt
             else:
-                body["systemPrompt"] = sys_txt[:_SYS_SPLIT_KEEP]
-                sisa_sp = sys_txt[_SYS_SPLIT_KEEP:].strip()
+                kept_sp, sisa_sp = _pecah_system_prompt(sys_txt, _SYS_SPLIT_KEEP)
+                body["systemPrompt"] = kept_sp
                 if sisa_sp:
                     p_arr.insert(0, {"role": "user", "content": sisa_sp, "isFile": True})
         body["prompt"] = p_arr
@@ -1021,8 +1059,8 @@ def _classic_body(prompt, lcc_on=True, opts=None):
                 body["systemPrompt"] = kepala_s
                 isi = ekor
             else:
-                body["systemPrompt"] = kepala_s[:_SYS_SPLIT_KEEP]
-                sisa_k = kepala_s[_SYS_SPLIT_KEEP:].strip()
+                kept_k, sisa_k = _pecah_system_prompt(kepala_s, _SYS_SPLIT_KEEP)
+                body["systemPrompt"] = kept_k
                 isi = (sisa_k + "\n\n" + ekor) if sisa_k else ekor
 
     isfile_min = _ambang_isfile(len(body.get("systemPrompt") or ""))
@@ -1206,10 +1244,10 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         if r.status_code == 400 and not cancel_ev.is_set() and len(body.get("systemPrompt") or "") > 32000:
             _tutup_resp(r)
             sp = body.get("systemPrompt") or ""
-            # Pertahankan 28k karakter pertama tetap di `systemPrompt` berotoritas tinggi;
-            # hanya limpahkan sisanya ke `prompt[0]` (`isFile: True`) agar model tidak kehilangan sistem.
-            body["systemPrompt"] = sp[:28000]
-            sisa_sp = sp[28000:].strip()
+            # Pertahankan 28k karakter pertama (serta instruksi format tool) tetap di `systemPrompt`;
+            # limpahkan kelebihannya ke `prompt[0]` (`isFile: True`) secara line/tag-aware.
+            kept_sp, sisa_sp = _pecah_system_prompt(sp, _SYS_SPLIT_KEEP)
+            body["systemPrompt"] = kept_sp
             if sisa_sp:
                 body["prompt"] = [{"role": "user", "content": sisa_sp, "isFile": True}] + list(body.get("prompt") or [])
             _siap_ulang()
@@ -1635,8 +1673,8 @@ class WorkerRuntime:
                 if not buf:
                     return
                 now = time.monotonic()
-                if not paksa and (buf_len[0] < 120
-                                  and now - last_flush[0] < 0.08):
+                if not paksa and (buf_len[0] < 40
+                                  and now - last_flush[0] < 0.03):
                     return
                 teks = "".join(buf)
                 buf.clear()
@@ -1720,8 +1758,8 @@ class WorkerRuntime:
             if len(self.seen) > 200:
                 self.seen.pop(next(iter(self.seen)))
         self._pub(self.pool_topic, res, penting=True)
-        print("  %s -> %dms status=%s rem=%s err=%s ans=%r" % (
-            tid, ms, status, rem, err[:60], ans[:30]), flush=True)
+        print("  %s -> %dms status=%s rem=%s err=%s len=%d" % (
+            tid, ms, status, rem, err[:60], len(ans or "")), flush=True)
 
 
 def main():
@@ -1731,13 +1769,27 @@ def main():
     pool_topik = POOL or os.environ.get("POOL") or (topik + "-p")
 
     t0 = time.monotonic()
-    try:
-        ip = _session().get("https://api.ipify.org", timeout=15).text.strip()
-    except Exception:
-        ip = "?"
-
     rt = WorkerRuntime(wid=WID, pool_topic=pool_topik, cap=CAP, idle=IDLE,
                        run_topic=topik)
+
+    ip_box = ["?"]
+
+    def _cari_ip():
+        try:
+            ip_box[0] = _session().get("https://api.ipify.org", timeout=4).text.strip() or "?"
+        except Exception:
+            pass
+
+    def _panaskan_tok():
+        try:
+            TOK.warm()
+        except Exception as e:
+            print("gagal panaskan token: %s" % str(e)[:120], flush=True)
+
+    ip_th = threading.Thread(target=_cari_ip, daemon=True)
+    warm_th = threading.Thread(target=_panaskan_tok, daemon=True)
+    ip_th.start()
+    warm_th.start()
 
     threading.Thread(target=listen, args=(rt.stop, rt.on_msg, topik), daemon=True).start()
     threading.Thread(target=_pengirim, args=(rt.stop,), daemon=True).start()
@@ -1750,10 +1802,9 @@ def main():
         rt.stop.set()
         return
 
-    try:
-        TOK.warm()
-    except Exception as e:
-        print("gagal panaskan token: %s" % str(e)[:120], flush=True)
+    warm_th.join(timeout=10.0)
+    ip_th.join(timeout=0.1)
+    ip = ip_box[0]
 
     publish(pool_topik, {"t": "up", "id": WID, "ip": ip, "v": VER_WORKER,
                          "warm": int((time.monotonic() - t0) * 1000)},

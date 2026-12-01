@@ -23,12 +23,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: siapkan dependensi
-        run: pip install --quiet curl_cffi==0.17.0
       - name: jalankan
         env:
-          TOPIC: ${{ inputs.topic }}
-          POOL: ${{ inputs.pool }}
+          TOPIC: ${{ secrets.VENICE_TOPIC || inputs.topic }}
+          POOL: ${{ secrets.VENICE_POOL || inputs.pool }}
           IDLE: ${{ inputs.idle }}
           BUS_KEY: ${{ secrets.VENICE_BUS_KEY }}
           MQTT_HOST: ${{ secrets.VENICE_MQTT_HOST }}
@@ -39,17 +37,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Nama repo & SHA diambil dari konteks immutable (${{ github.sha }}).
-          # Memakai GitHub REST API (`application/vnd.github.raw+json`) karena
-          # `raw.githubusercontent.com` kerap menolak GITHUB_TOKEN (404) pada repo privat.
+          # Jalankan instalasi dependensi + unduh skrip secara paralel.
           API="https://api.github.com/repos/${{ github.repository }}/contents"
+          pip install --quiet --disable-pip-version-check --no-cache-dir curl_cffi==0.17.0 &
+          p0=$!
           curl -fsS --retry 3 --retry-delay 2 -m 30 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            -o /tmp/worker.py "$API/worker.py?ref=${{ github.sha }}"
+            -o /tmp/worker.py "$API/worker.py?ref=${{ github.sha }}" &
+          p1=$!
           curl -fsS --retry 3 --retry-delay 2 -m 30 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            -o /tmp/mqtt.py "$API/mqtt.py?ref=${{ github.sha }}"
+            -o /tmp/mqtt.py "$API/mqtt.py?ref=${{ github.sha }}" &
+          p2=$!
+          wait "$p0" && wait "$p1" && wait "$p2"
           python3 /tmp/worker.py
