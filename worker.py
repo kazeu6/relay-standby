@@ -893,8 +893,7 @@ def _susun_turns_classic(turns, allow_vision=True, native_mid_system=True):
             continue
         role = (m.get("role") or "user").strip().lower()
         content = m.get("content")
-        if not isinstance(content, str):
-            content = ""
+        content = content.replace("\x00", "") if isinstance(content, str) else ""
         imgs = (
             _bersih_b64_gambar(m.get("images") or m.get("imagePath"))
             if (allow_vision and role not in ("system", "assistant")) else []
@@ -1050,7 +1049,7 @@ def _classic_body(prompt, lcc_on=True, opts=None):
             body["enableLargeContextChat"] = True
         return body
 
-    isi = prompt or ""
+    isi = (prompt or "").replace("\x00", "")
     if _SEP_PERCAKAPAN in isi:
         kepala, ekor = isi.split(_SEP_PERCAKAPAN, 1)
         if kepala.strip() and ekor.strip():
