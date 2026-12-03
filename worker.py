@@ -113,13 +113,17 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "28"
+VER_WORKER = "29"
 
 _BUS = [None]
+_BUS_READY = threading.Event()
 _KIRIM = []
 _KIRIM_LOCK = threading.Lock()
+_KIRIM_COND = threading.Condition(_KIRIM_LOCK)
 _KIRIM_MAX_DELTA = 200
 _KIRIM_MAX_TOTAL = 500
+_DROP_LOG_LOCK = threading.Lock()
+_DROP_LOG_AT = [0.0]
 
 H = {"content-type": "application/json",
      "origin": "https://venice.ai",
@@ -429,6 +433,7 @@ def _rilis_sesi(rusak=False):
 def _antre_kirim_locked(item, depan=False):
     """Masukkan pesan ke antrean `_KIRIM`; pesan `penting=True` tak pernah kalah oleh delta."""
     _, _, penting = item
+    ditambah = False
     if penting:
         if len(_KIRIM) >= _KIRIM_MAX_TOTAL:
             # Buang pesan non-penting (delta/beat) paling tua agar pesan penting tetap masuk.
@@ -441,16 +446,23 @@ def _antre_kirim_locked(item, depan=False):
                 _KIRIM.insert(0, item)
             else:
                 _KIRIM.append(item)
+            ditambah = True
     else:
         if len(_KIRIM) < _KIRIM_MAX_DELTA:
             _KIRIM.append(item)
+            ditambah = True
+    if ditambah:
+        _KIRIM_COND.notify_all()
 
 
 def publish(topic, payload, penting=False, bus_key=None):
     """Kirim laporan lewat MQTT tanpa memblokir thread pembaca dan menjaga urutan."""
     payload = {**payload, "ts": time.time()}
     key = BUS_KEY if bus_key is None else bus_key
-    data = mqtt.seal_frame(key, topic, payload) if key else json.dumps(payload)
+    data = (
+        mqtt.seal_frame(key, topic, payload, binary=True)
+        if key else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
     with _KIRIM_LOCK:
         ada_antre = bool(_KIRIM)
     c = _BUS[0]
@@ -469,10 +481,13 @@ def _pengirim(stop):
     """Kirim ulang pesan yang gagal lewat bus aktif atau koneksi sekali pakai secara terurut."""
     while not stop.is_set():
         with _KIRIM_LOCK:
-            butir = _KIRIM.pop(0) if _KIRIM else None
-        if not butir:
-            stop.wait(0.2)
-            continue
+            while not _KIRIM and not stop.is_set():
+                _KIRIM_COND.wait(timeout=0.5)
+            if stop.is_set():
+                return
+            butir = _KIRIM.pop(0)
+            if not _KIRIM:
+                _KIRIM_COND.notify_all()
         topic, data, penting = butir
         c = _BUS[0]
         if c and c.connected:
@@ -629,9 +644,17 @@ def _bersih_b64_gambar(vals):
 
 def _panjang_json_teks(body):
     """Ukuran UTF-8 JSON body tanpa base64 `imagePath` agar lampiran gambar tak memicu dead-zone."""
+    p_raw = body.get("prompt") or []
+    c_chars = len(body.get("systemPrompt") or "") + sum(
+        len(m.get("content") or "") for m in p_raw if isinstance(m, dict)
+    )
+    if c_chars < 16000:
+        return c_chars + 128
+    if c_chars > 90000:
+        return c_chars
     p_bersih = [
         {k: v for k, v in m.items() if k != "imagePath"} if isinstance(m, dict) else m
-        for m in (body.get("prompt") or [])
+        for m in p_raw
     ]
     return len(json.dumps({**body, "prompt": p_bersih}, ensure_ascii=False).encode("utf-8"))
 
@@ -1172,6 +1195,10 @@ def _baca_body_err(resp, max_bytes=8192):
     return teks
 
 
+def _encode_body(body):
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
     """Satu chat murni lewat Classic `/api/inference/chat`. Kembalikan (jawaban, status, sisa_kuota, err)."""
     sesi = _session()
@@ -1184,8 +1211,10 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
     with _LCC_LOCK:
         lcc_on = _LCC[0]
     body = _classic_body(prompt, lcc_on=lcc_on, opts=opts)
+    body_bytes = _encode_body(body)
 
     def _siap_ulang(paksa_tok=False):
+        nonlocal body_bytes
         body["requestId"] = str(uuid.uuid4())
         hdr["x-venice-request-timestamp-ms"] = str(int(time.time() * 1000))
         try:
@@ -1194,6 +1223,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 hdr["x-venice-client-attestation"] = tok_baru
         except Exception:
             pass
+        body_bytes = _encode_body(body)
 
     def _err_l(resp):
         return _baca_body_err(resp).lower()
@@ -1223,7 +1253,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
     sesi_rusak = False
     r = None
     try:
-        r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+        r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
         r_box[0] = r
         # Pemulihan otomatis HTTP 413 (`USER_PROMPT_TOO_LONG` pada tier gratis ~25k tok/single-turn):
         # pecah systemPrompt > 28k & naikkan pesan user besar ke `isFile: True` + penutup pendek.
@@ -1234,7 +1264,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 continue
             _tutup_resp(r)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
             r_box[0] = r
 
         # Urutan fallback HTTP 400 aman: systemPrompt > 32k DULU sebelum LCC,
@@ -1250,7 +1280,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             if sisa_sp:
                 body["prompt"] = [{"role": "user", "content": sisa_sp, "isFile": True}] + list(body.get("prompt") or [])
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
             r_box[0] = r
 
         if (r.status_code == 400 and not cancel_ev.is_set()
@@ -1260,14 +1290,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
             r_box[0] = r
 
         if r.status_code == 400 and not cancel_ev.is_set() and body.get("enableLargeContextChat"):
             _tutup_resp(r)
             body.pop("enableLargeContextChat", None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
             r_box[0] = r
             if r.status_code == 200:
                 with _LCC_LOCK:
@@ -1276,13 +1306,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 # Melepas LCC tidak menyembuhkan 400 (atau terkena 401/429/5xx) ->
                 # JANGAN racuni `_LCC` secara permanen!
                 body["enableLargeContextChat"] = True
+                body_bytes = _encode_body(body)
 
         if r.status_code == 400 and not cancel_ev.is_set() and any(k in body for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType")):
             _tutup_resp(r)
             for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
             r_box[0] = r
 
         if r.status_code in (401, 403) and not cancel_ev.is_set():
@@ -1295,7 +1326,8 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 body["requestId"] = str(uuid.uuid4())
                 hdr["x-venice-request-timestamp-ms"] = str(int(time.time() * 1000))
                 hdr["x-venice-client-attestation"] = tok_baru
-                r = sesi.post(CHAT_URL, headers=hdr, json=body, timeout=_HTTP_TIMEOUT,
+                body_bytes = _encode_body(body)
+                r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT,
                               stream=True)
                 r_box[0] = r
         if cancel_ev.is_set() or (stop_check and stop_check()):
@@ -1306,7 +1338,8 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             return "", r.status_code, r.headers.get("x-ratelimit-remaining"), \
                 err or ("HTTP %s tanpa body" % r.status_code)
 
-        ans = ""
+        ans_parts = []
+        ans_len = [0]
         cadangan = ""
         jenis = {}
         dalam_think = [False]
@@ -1314,12 +1347,13 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         refs = []
 
         def emit(potong):
-            nonlocal ans
             if not potong:
                 return
-            ans += potong
+            off = ans_len[0]
+            ans_parts.append(potong)
+            ans_len[0] = off + len(potong)
             if on_delta:
-                on_delta(len(ans) - len(potong), potong)
+                on_delta(off, potong)
 
         def proses(ln):
             """Urai satu baris NDJSON Classic (`content`/`meta`/`status`/`fallback`). Kembalikan True kalau ada kemajuan nyata."""
@@ -1420,12 +1454,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             dalam_think[0] = False
             emit("</think>")
 
+        ans = "".join(ans_parts)
         if (body.get("webEnabled") and refs
                 and (not isinstance(opts, dict) or opts.get("web_citations", True) is not False)
                 and ans.strip()):
             blok_ref = _format_referensi(refs)
             if blok_ref:
                 emit(blok_ref)
+                ans = "".join(ans_parts)
 
         if not ans.strip() and cadangan.strip():
             ans = cadangan
@@ -1469,7 +1505,7 @@ def listen(stop, on_msg, topic=None):
                 if stop.is_set():
                     return
                 try:
-                    on_msg({"message": payload.decode("utf-8", "replace")})
+                    on_msg({"message": payload})
                 except Exception:
                     pass
 
@@ -1478,15 +1514,18 @@ def listen(stop, on_msg, topic=None):
             c.subscribe(topik)
             c.start()
             _BUS[0] = c
+            _BUS_READY.set()
             print("listen mqtt %s:%d topik=%s" % (MQTT_HOST, MQTT_PORT, topik),
                   flush=True)
             while c.connected and not stop.is_set():
-                time.sleep(0.5)
+                c._stop.wait(0.5)
             _BUS[0] = None
+            _BUS_READY.clear()
             c.close()
             print("mqtt putus, sambung ulang", flush=True)
         except Exception as e:
             _BUS[0] = None
+            _BUS_READY.clear()
             if c is not None:
                 try:
                     c.close()
@@ -1494,11 +1533,13 @@ def listen(stop, on_msg, topic=None):
                     pass
             print("mqtt error: %s" % str(e)[:120], flush=True)
         if not stop.is_set():
-            time.sleep(1.0)
+            stop.wait(1.0)
 
 
 def _baca_prompt(task):
-    """Ekstrak prompt dari payload tugas MQTT (mendukung `prompt_z` zlib+base64)."""
+    """Ekstrak prompt dari payload tugas MQTT (mendukung `_raw_z` biner maupun `prompt_z` zlib+base64)."""
+    if task.get("_z_kind") == "prompt" and isinstance(task.get("_raw_z"), (bytes, bytearray, memoryview)):
+        return mqtt._safe_zlib_decompress(task["_raw_z"]).decode("utf-8")
     pz = task.get("prompt_z")
     if isinstance(pz, str) and pz:
         return zlib.decompress(base64.b64decode(pz.encode("ascii"))).decode("utf-8")
@@ -1506,7 +1547,14 @@ def _baca_prompt(task):
 
 
 def _baca_turns(task):
-    """Ekstrak daftar `turns` natif dari payload tugas MQTT (`turns_z` atau `turns`)."""
+    """Ekstrak daftar `turns` natif dari payload tugas MQTT (`_raw_z`, `turns_z`, atau `turns`)."""
+    if task.get("_z_kind") == "turns" and isinstance(task.get("_raw_z"), (bytes, bytearray, memoryview)):
+        try:
+            data = json.loads(mqtt._safe_zlib_decompress(task["_raw_z"]).decode("utf-8"))
+            if isinstance(data, list):
+                return data
+        except Exception:
+            return None
     tz = task.get("turns_z")
     if isinstance(tz, str) and tz:
         try:
@@ -1548,39 +1596,53 @@ class WorkerRuntime:
         self.seen = {}           # tid -> payload hasil (dedupe kirim ulang)
         self.batal_set = set()   # tid yang dibatalkan pengelola
         self.kunci = threading.Lock()
+        self._state_cond = threading.Condition(self.kunci)
 
     def _is_cancelled(self, tid):
         with self.kunci:
             return tid in self.batal_set
 
+    def _should_exit_locked(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self.used >= self.cap and self.doing == 0:
+            return True
+        if self.stop.is_set() and self.doing == 0:
+            return True
+        if self.draining.is_set() and self.doing == 0:
+            return True
+        if self.doing == 0 and (now - self.last_task > self.idle):
+            return True
+        return False
+
     def should_exit(self, now=None):
         now = time.monotonic() if now is None else now
         with self.kunci:
-            used = self.used
-            doing = self.doing
-            last_task = self.last_task
-        if used >= self.cap and doing == 0:
-            return True
-        if self.stop.is_set() and doing == 0:
-            return True
-        if self.draining.is_set() and doing == 0:
-            return True
-        if doing == 0 and (now - last_task > self.idle):
-            return True
-        return False
+            return self._should_exit_locked(now=now)
 
     def on_msg(self, o):
         raw = o.get("message", "")
         if self.bus_key:
             try:
-                raw = mqtt.open_frame(self.bus_key, self.run_topic, raw,
-                                      replay_guard=self._replay)
-            except ValueError:
+                task = mqtt.open_frame_obj(self.bus_key, self.run_topic, raw,
+                                           replay_guard=self._replay)
+            except Exception as e:
+                now_drop = time.monotonic()
+                tampilkan = False
+                with _DROP_LOG_LOCK:
+                    if now_drop - _DROP_LOG_AT[0] >= 30.0:
+                        _DROP_LOG_AT[0] = now_drop
+                        tampilkan = True
+                if tampilkan:
+                    print("[worker] frame MQTT non-VE3/rusak dibuang: %s" % str(e)[:120],
+                          file=sys.stderr, flush=True)
                 return
-        try:
-            task = json.loads(raw)
-        except Exception:
-            return
+        else:
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                raw = bytes(raw).decode("utf-8", "replace")
+            try:
+                task = json.loads(raw)
+            except Exception:
+                return
         if not isinstance(task, dict):
             return
 
@@ -1596,9 +1658,10 @@ class WorkerRuntime:
             if task.get("to") in (self.wid, "any"):
                 with self.kunci:
                     d = self.doing
+                    self.draining.set()
+                    self._state_cond.notify_all()
                 print("diperintahkan pensiun (tunggu %d chat selesai)" % d,
                       flush=True)
-                self.draining.set()
             return
 
         if jenis == "cancel":
@@ -1665,6 +1728,9 @@ class WorkerRuntime:
         buf_len = [0]
         off_awal = [0]
         last_flush = [time.monotonic()]
+        delta_utuh = [True]
+        stream_len = [0]
+        stream_crc = [0]
         kunci_delta = threading.Lock()
 
         def flush(paksa=False):
@@ -1672,8 +1738,8 @@ class WorkerRuntime:
                 if not buf:
                     return
                 now = time.monotonic()
-                if not paksa and (buf_len[0] < 40
-                                  and now - last_flush[0] < 0.03):
+                if (not paksa and off_awal[0] > 0
+                        and buf_len[0] < 24 and (now - last_flush[0]) < 0.012):
                     return
                 teks = "".join(buf)
                 buf.clear()
@@ -1681,8 +1747,9 @@ class WorkerRuntime:
                 last_flush[0] = now
                 offset_kirim = off_awal[0]
                 off_awal[0] += len(teks)
-            self._pub(self.pool_topic, {"t": "d", "id": self.wid, "tid": tid,
-                                        "o": offset_kirim, "c": teks})
+            if self._pub(self.pool_topic, {"t": "d", "id": self.wid, "tid": tid,
+                                           "o": offset_kirim, "c": teks}) is False:
+                delta_utuh[0] = False
 
         def on_delta(off, teks):
             if not mau_stream:
@@ -1692,12 +1759,18 @@ class WorkerRuntime:
                     buf.clear()
                     buf_len[0] = 0
                     off_awal[0] = 0
-                self._pub(self.pool_topic, {"t": "d", "id": self.wid, "tid": tid,
-                                            "o": -1, "c": ""})
+                    delta_utuh[0] = True
+                    stream_len[0] = 0
+                    stream_crc[0] = 0
+                if self._pub(self.pool_topic, {"t": "d", "id": self.wid, "tid": tid,
+                                               "o": -1, "c": ""}) is False:
+                    delta_utuh[0] = False
                 return
             with kunci_delta:
                 buf.append(teks)
                 buf_len[0] += len(teks)
+                stream_len[0] += len(teks)
+                stream_crc[0] = zlib.crc32(teks.encode("utf-8"), stream_crc[0])
             flush()
 
         def catat_maju(n):
@@ -1724,6 +1797,7 @@ class WorkerRuntime:
                 res = {"t": "res", "id": self.wid, "tid": tid,
                        "err": str(e)[:150], "used": self.used}
                 self.seen[tid] = res
+                self._state_cond.notify_all()
             self._pub(self.pool_topic, res, penting=True)
             return
 
@@ -1737,6 +1811,7 @@ class WorkerRuntime:
                 self.last_task = time.monotonic()
                 self.batal_set.discard(tid)
                 self.seen.pop(tid, None)
+                self._state_cond.notify_all()
             print("[kerja] tugas %s dibatalkan pengelola, keluar" % tid, flush=True)
             return
 
@@ -1744,18 +1819,50 @@ class WorkerRuntime:
         if mau_stream:
             flush(paksa=True)
         ms = int((time.monotonic() - t1) * 1000)
+        ans_bytes = ans.encode("utf-8") if ans else b""
+        ans_crc = zlib.crc32(ans_bytes) if ans_bytes else 0
+        with kunci_delta:
+            s_len = stream_len[0]
+            s_crc = stream_crc[0]
+        bisa_streamed = bool(
+            mau_stream and delta_utuh[0] and status == 200 and not err and ans
+            and s_len == len(ans) and s_crc == ans_crc
+        )
+        pakai_ans_z = bool(
+            not bisa_streamed and not self.bus_key and task.get("z_res")
+            and status == 200 and not err and ans and len(ans) >= 4096
+        )
+        ans_z = (
+            base64.b64encode(zlib.compress(ans_bytes, level=3)).decode("ascii")
+            if pakai_ans_z else ""
+        )
         with self.kunci:
             if status == 200 and ans:
                 self.used += 1
             n = self.used
             self.doing = max(0, self.doing - 1)
             self.last_task = time.monotonic()
-            res = {"t": "res", "id": self.wid, "tid": tid, "ans": ans,
+            res = {"t": "res", "id": self.wid, "tid": tid,
                    "ms": ms, "status": status, "rem": rem,
                    "err": err, "used": n}
-            self.seen[tid] = res
+            if bisa_streamed:
+                res["streamed"] = True
+                res["ans_len"] = len(ans)
+                res["ans_crc"] = ans_crc
+            elif pakai_ans_z and len(ans_z) < len(ans):
+                res["streamed"] = False
+                res["ans_z"] = ans_z
+            else:
+                res["streamed"] = False
+                res["ans"] = ans
+            seen_res = {**res, "ans": ans, "streamed": False}
+            seen_res.pop("ans_z", None)
+            seen_res.pop("ans_len", None)
+            seen_res.pop("ans_crc", None)
+            self.seen[tid] = seen_res
             if len(self.seen) > 200:
                 self.seen.pop(next(iter(self.seen)))
+            self._state_cond.notify_all()
         self._pub(self.pool_topic, res, penting=True)
         print("  %s -> %dms status=%s rem=%s err=%s len=%d" % (
             tid, ms, status, rem, err[:60], len(ans or "")), flush=True)
@@ -1792,13 +1899,14 @@ def main():
 
     threading.Thread(target=listen, args=(rt.stop, rt.on_msg, topik), daemon=True).start()
     threading.Thread(target=_pengirim, args=(rt.stop,), daemon=True).start()
-    tunggu = time.monotonic() + 20
-    while _BUS[0] is None and time.monotonic() < tunggu and not rt.stop.is_set():
-        time.sleep(0.05)
+    if _BUS[0] is None and not rt.stop.is_set():
+        _BUS_READY.wait(timeout=20.0)
 
     if _BUS[0] is None:
         print("mqtt tidak tersambung dalam 20s, keluar", flush=True)
         rt.stop.set()
+        with _KIRIM_LOCK:
+            _KIRIM_COND.notify_all()
         return
 
     warm_th.join(timeout=10.0)
@@ -1819,16 +1927,19 @@ def main():
                                  "v": VER_WORKER}, bus_key=rt.bus_key)
             with rt.kunci:
                 yatim_age = time.monotonic() - rt.yatim_at
-            if yatim_age > 90:
-                print("tidak disapa pengelola 90s, keluar (yatim)", flush=True)
-                # Pakai draining agar main() sempat mengirim `down` sebelum bus dimatikan!
-                rt.draining.set()
-                return
+                if yatim_age > 90:
+                    print("tidak disapa pengelola 90s, keluar (yatim)", flush=True)
+                    # Pakai draining agar main() sempat mengirim `down` sebelum bus dimatikan!
+                    rt.draining.set()
+                    rt._state_cond.notify_all()
+                    return
 
     threading.Thread(target=beat, daemon=True).start()
 
-    while not rt.should_exit():
-        time.sleep(1)
+    with rt.kunci:
+        while not rt._should_exit_locked():
+            sisa_idle = max(0.05, (rt.last_task + rt.idle) - time.monotonic()) if rt.doing == 0 else 5.0
+            rt._state_cond.wait(timeout=min(5.0, sisa_idle))
 
     with rt.kunci:
         used_final = rt.used
@@ -1836,14 +1947,16 @@ def main():
     publish(pool_topik, {"t": "down", "id": WID, "used": used_final},
             penting=True, bus_key=rt.bus_key)
     flush_dl = time.monotonic() + 2.0
-    while time.monotonic() < flush_dl:
-        with _KIRIM_LOCK:
-            masih_penting = any(p for _, _, p in _KIRIM)
-        if not masih_penting:
-            break
-        time.sleep(0.05)
-    time.sleep(0.1)
+    with _KIRIM_LOCK:
+        while any(p for _, _, p in _KIRIM):
+            sisa_fl = flush_dl - time.monotonic()
+            if sisa_fl <= 0:
+                break
+            _KIRIM_COND.wait(timeout=sisa_fl)
+    rt.stop.wait(0.05)
     rt.stop.set()
+    with _KIRIM_LOCK:
+        _KIRIM_COND.notify_all()
     print("worker %s keluar, dipakai %d kali" % (WID, used_final), flush=True)
 
 

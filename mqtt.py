@@ -19,6 +19,7 @@ import struct
 import threading
 import time
 import uuid
+import zlib
 
 CONNECT, CONNACK, PUBLISH, PUBACK, SUBSCRIBE = 1, 2, 3, 4, 8
 SUBACK, PINGREQ, PINGRESP, DISCONNECT = 9, 12, 13, 14
@@ -53,22 +54,8 @@ def _xor_bytes(data, ks):
     return bytes(out)
 
 
-def _stream_xor(key_b, nonce, data):
-    """Stream cipher v1 CTR berbasis HMAC-SHA256 + SHA-256 (kompatibilitas mundur)."""
-    if not data:
-        return b""
-    enc_key = hmac.new(key_b, b"venice-enc-v1:" + nonce, hashlib.sha256).digest()
-    n = len(data)
-    blocks = (n + 31) // 32
-    ks = b"".join(
-        hashlib.sha256(enc_key + struct.pack("!Q", i)).digest()
-        for i in range(blocks)
-    )[:n]
-    return _xor_bytes(data, ks)
-
-
 def _stream_xor_v2(key_b, nonce, data):
-    """Stream cipher v2 berbasis HMAC-SHA256 + SHAKE-256 XOF (1 panggilan C OpenSSL, stdlib murni)."""
+    """Stream cipher VE3 berbasis HMAC-SHA256 + SHAKE-256 XOF (1 panggilan C OpenSSL, stdlib murni)."""
     if not data:
         return b""
     enc_key = hmac.new(key_b, b"venice-enc-v2:" + nonce, hashlib.sha256).digest()
@@ -76,14 +63,40 @@ def _stream_xor_v2(key_b, nonce, data):
     return _xor_bytes(data, ks)
 
 
-def _hitung_mac(key_b, ver, nonce, topic, ts_ms, ct):
-    mac_key = hmac.new(key_b, ("venice-mac-%s:" % ver).encode("ascii") + nonce, hashlib.sha256).digest()
-    aad = ("%s|%s|%d|" % (ver, topic or "", int(ts_ms))).encode("utf-8")
-    h = hmac.new(mac_key, aad, hashlib.sha256)
+_VE3_MAGIC = b"VE3"
+_VE3_HDR = struct.Struct("!3sBQ16s32s")  # 60 byte header biner (0% bloat Base64/JSON)
+_VE3_FLAG_ZLIB = 0x01
+_VE3_FLAG_HYBRID = 0x02
+_VE3_FLAG_TURNS = 0x04
+
+
+def _hitung_mac_v3(key_b, flags, nonce, topic, ts_ms, ct):
+    mac_key = hmac.new(key_b, b"venice-mac-v3:" + nonce, hashlib.sha256).digest()
+    h = hmac.new(mac_key, struct.pack("!BQ", int(flags), int(ts_ms)), hashlib.sha256)
+    h.update((topic or "").encode("utf-8"))
+    h.update(b"\x00")
     h.update(nonce)
-    h.update(b"|")
     h.update(ct)
     return h.digest()
+
+
+def _safe_zlib_decompress(data):
+    """Dekompresi zlib berbatas MAX_PACKET_SIZE (anti zip-bomb)."""
+    try:
+        dobj = zlib.decompressobj()
+        out = dobj.decompress(data, MAX_PACKET_SIZE + 1)
+        if dobj.unconsumed_tail or len(out) > MAX_PACKET_SIZE:
+            raise ValueError("dekompresi frame melebihi batas")
+        tail = dobj.flush()
+        if tail:
+            if len(out) + len(tail) > MAX_PACKET_SIZE:
+                raise ValueError("dekompresi frame melebihi batas")
+            out += tail
+        return out
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("kompresi zlib frame rusak")
 
 
 class ReplayGuard:
@@ -114,60 +127,112 @@ class ReplayGuard:
             return True
 
 
-def seal_frame(key, topic, payload):
-    """Bungkus payload JSON/str ke amplop terenkripsi + HMAC-SHA256 (Encrypt-then-MAC)."""
+def seal_frame(key, topic, payload, binary=True):
+    """Bungkus payload ke frame biner AEAD Encrypt-then-MAC `VE3` (protokol v29, 0% Base64)."""
     key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
-    if isinstance(payload, bytes):
-        pt = payload
-    elif isinstance(payload, str):
-        pt = payload.encode("utf-8")
-    else:
-        pt = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     nonce = secrets.token_bytes(16)
     ts_ms = int(time.time() * 1000)
+
+    flags = 0
+    pt = None
+    if isinstance(payload, dict) and isinstance(payload.get("_raw_z"), (bytes, bytearray, memoryview)):
+        raw_z = bytes(payload["_raw_z"])
+        if raw_z:
+            is_turns = payload.get("_z_kind") == "turns"
+            meta = {k: v for k, v in payload.items() if k not in ("_raw_z", "_z_kind")}
+            meta_b = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            pt = struct.pack("!I", len(meta_b)) + meta_b + raw_z
+            flags = _VE3_FLAG_HYBRID | (_VE3_FLAG_TURNS if is_turns else 0)
+    elif isinstance(payload, dict) and ("turns_z" in payload or "prompt_z" in payload):
+        is_turns = "turns_z" in payload
+        z_field = "turns_z" if is_turns else "prompt_z"
+        z_b64 = payload.get(z_field)
+        if isinstance(z_b64, str) and z_b64:
+            raw_z = base64.b64decode(z_b64.encode("ascii"))
+            meta = {k: v for k, v in payload.items() if k != z_field}
+            meta_b = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            pt = struct.pack("!I", len(meta_b)) + meta_b + raw_z
+            flags = _VE3_FLAG_HYBRID | (_VE3_FLAG_TURNS if is_turns else 0)
+    if pt is None:
+        if isinstance(payload, bytes):
+            pt = payload
+        elif isinstance(payload, str):
+            pt = payload.encode("utf-8")
+        else:
+            pt = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(pt) >= 512:
+            pt_z = zlib.compress(pt, level=3)
+            if len(pt_z) + 8 < len(pt):
+                pt = pt_z
+                flags = _VE3_FLAG_ZLIB
     ct = _stream_xor_v2(key_b, nonce, pt)
-    tag = _hitung_mac(key_b, "v2", nonce, topic, ts_ms, ct)
-    return json.dumps({
-        "enc": "v2",
-        "n": base64.b64encode(nonce).decode("ascii"),
-        "ts": ts_ms,
-        "ct": base64.b64encode(ct).decode("ascii"),
-        "mac": base64.b64encode(tag).decode("ascii"),
-    }, separators=(",", ":"))
+    tag = _hitung_mac_v3(key_b, flags, nonce, topic, ts_ms, ct)
+    return _VE3_HDR.pack(_VE3_MAGIC, flags, ts_ms, nonce, tag) + ct
 
 
-def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
-    """Verifikasi HMAC + kesegaran timestamp + anti-replay, lalu dekripsi frame (v2 & v1)."""
-    key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
-    if isinstance(raw_msg, bytes):
-        raw_msg = raw_msg.decode("utf-8", "replace")
-    try:
-        env = json.loads(raw_msg)
-    except Exception:
-        raise ValueError("frame MQTT bukan JSON valid")
-    ver = env.get("enc") if isinstance(env, dict) else None
-    if ver not in ("v1", "v2"):
-        raise ValueError("frame MQTT tidak terenkripsi (wajib enc=v1/v2)")
-    ts_ms = env.get("ts")
-    if isinstance(ts_ms, bool) or not isinstance(ts_ms, (int, float)) or not math.isfinite(float(ts_ms)):
-        raise ValueError("timestamp frame tidak valid")
+def _open_ve3(key_b, topic, raw_bytes, replay_guard=None, max_skew_s=120.0):
+    mv = memoryview(raw_bytes)
+    if len(mv) < _VE3_HDR.size:
+        raise ValueError("frame VE3 terlalu pendek")
+    magic, flags, ts_ms, nonce, tag = _VE3_HDR.unpack_from(mv, 0)
+    if magic != _VE3_MAGIC:
+        raise ValueError("magic frame VE3 tidak cocok")
     if abs(time.time() * 1000.0 - float(ts_ms)) > float(max_skew_s) * 1000.0:
         raise ValueError("timestamp frame di luar jendela toleransi")
-    try:
-        nonce = base64.b64decode(env["n"].encode("ascii"), validate=True)
-        ct = base64.b64decode(env["ct"].encode("ascii"), validate=True)
-        tag = base64.b64decode(env["mac"].encode("ascii"), validate=True)
-    except Exception:
-        raise ValueError("encoding amplop frame rusak")
-    if len(nonce) != 16 or len(tag) != 32:
-        raise ValueError("panjang nonce/mac frame tidak valid")
-    expected = _hitung_mac(key_b, ver, nonce, topic, ts_ms, ct)
+    ct = bytes(mv[_VE3_HDR.size:])
+    expected = _hitung_mac_v3(key_b, flags, nonce, topic, ts_ms, ct)
     if not hmac.compare_digest(expected, tag):
         raise ValueError("tanda tangan HMAC frame tidak cocok")
     if replay_guard is not None and not replay_guard.check_and_add(nonce):
         raise ValueError("frame MQTT replay terdeteksi")
-    pt = _stream_xor_v2(key_b, nonce, ct) if ver == "v2" else _stream_xor(key_b, nonce, ct)
+    pt = _stream_xor_v2(key_b, nonce, ct)
+    return flags, pt
+
+
+def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
+    """Verifikasi HMAC + kesegaran timestamp + anti-replay, lalu dekripsi frame biner `VE3` (v29)."""
+    key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not isinstance(raw_msg, (bytes, bytearray, memoryview)) or len(raw_msg) < 3 or bytes(raw_msg[:3]) != _VE3_MAGIC:
+        raise ValueError("frame MQTT wajib biner VE3 (v29)")
+    flags, pt = _open_ve3(key_b, topic, raw_msg, replay_guard=replay_guard, max_skew_s=max_skew_s)
+    if flags & _VE3_FLAG_HYBRID:
+        if len(pt) < 4:
+            raise ValueError("hybrid frame VE3 rusak")
+        meta_len = struct.unpack_from("!I", pt, 0)[0]
+        if meta_len > len(pt) - 4:
+            raise ValueError("panjang meta VE3 tidak valid")
+        meta = json.loads(bytes(pt[4:4 + meta_len]).decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError("meta VE3 bukan objek")
+        z_field = "turns_z" if (flags & _VE3_FLAG_TURNS) else "prompt_z"
+        meta[z_field] = base64.b64encode(pt[4 + meta_len:]).decode("ascii")
+        return json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+    if flags & _VE3_FLAG_ZLIB:
+        pt = _safe_zlib_decompress(pt)
     return pt.decode("utf-8")
+
+
+def open_frame_obj(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
+    """Dekripsi & langsung urai objek JSON dari frame biner `VE3` (nol Base64 untuk payload terkompresi)."""
+    key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not isinstance(raw_msg, (bytes, bytearray, memoryview)) or len(raw_msg) < 3 or bytes(raw_msg[:3]) != _VE3_MAGIC:
+        raise ValueError("frame MQTT wajib biner VE3 (v29)")
+    flags, pt = _open_ve3(key_b, topic, raw_msg, replay_guard=replay_guard, max_skew_s=max_skew_s)
+    if flags & _VE3_FLAG_HYBRID:
+        if len(pt) < 4:
+            raise ValueError("hybrid frame VE3 rusak")
+        meta_len = struct.unpack_from("!I", pt, 0)[0]
+        if meta_len > len(pt) - 4:
+            raise ValueError("panjang meta VE3 tidak valid")
+        meta = json.loads(bytes(pt[4:4 + meta_len]).decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError("meta VE3 bukan objek")
+        meta["_raw_z"] = pt[4 + meta_len:]
+        meta["_z_kind"] = "turns" if (flags & _VE3_FLAG_TURNS) else "prompt"
+        return meta
+    if flags & _VE3_FLAG_ZLIB:
+        pt = _safe_zlib_decompress(pt)
+    return json.loads(pt.decode("utf-8"))
 
 
 def _str(s):
@@ -279,10 +344,12 @@ class Client:
     def connect(self, timeout=15):
         s = socket.create_connection((self.host, self.port), timeout=timeout)
         try:
-            try:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            except OSError:
-                pass
+            for lvl, opt in ((socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                             (socket.IPPROTO_TCP, socket.TCP_NODELAY)):
+                try:
+                    s.setsockopt(lvl, opt, 1)
+                except OSError:
+                    pass
             s.settimeout(timeout)
             if self.tls:
                 # Default port 8883 memakai TLS; jangan fallback ke plaintext.
@@ -555,50 +622,53 @@ class Client:
         ping_sent_at = 0.0
         read_to = min(2.0, max(0.1, self._ping_timeout / 3.0))
 
-        while not self._stop.is_set():
-            s = self.sock
-            if s is None or not self.connected:
-                return
-            try:
-                ptype, flags, body = self._read_packet(timeout=read_to)
-            except socket.timeout:
-                ptype = None
-            except Exception:
-                self.close()
-                return
-
-            if ptype == PUBLISH:
-                try:
-                    self._dispatch_publish(flags, body)
-                except ConnectionError:
-                    self.close()
+        try:
+            while not self._stop.is_set():
+                s = self.sock
+                if s is None or not self.connected:
                     return
-            elif ptype == PINGRESP:
-                awaiting_pingresp = False
-            elif ptype == SUBACK and len(body) >= 3:
-                rpid = struct.unpack("!H", body[:2])[0]
-                rc = body[2]
-                with self._lock:
-                    self._suback_rc[rpid] = rc
-                    ev = self._subacks.get(rpid)
-                if ev:
-                    ev.set()
-
-            now = time.monotonic()
-            if awaiting_pingresp and (now - ping_sent_at >= self._ping_timeout):
-                # Koneksi TCP half-open: broker tidak membalas PINGREQ.
-                self.close()
-                return
-
-            if not awaiting_pingresp and (now - last_ping >= self.keepalive * 0.6):
                 try:
-                    self.ping()
+                    ptype, flags, body = self._read_packet(timeout=read_to)
+                except socket.timeout:
+                    ptype = None
                 except Exception:
                     self.close()
                     return
-                awaiting_pingresp = True
-                ping_sent_at = now
-                last_ping = now
+
+                if ptype == PUBLISH:
+                    try:
+                        self._dispatch_publish(flags, body)
+                    except ConnectionError:
+                        self.close()
+                        return
+                elif ptype == PINGRESP:
+                    awaiting_pingresp = False
+                elif ptype == SUBACK and len(body) >= 3:
+                    rpid = struct.unpack("!H", body[:2])[0]
+                    rc = body[2]
+                    with self._lock:
+                        self._suback_rc[rpid] = rc
+                        ev = self._subacks.get(rpid)
+                    if ev:
+                        ev.set()
+
+                now = time.monotonic()
+                if awaiting_pingresp and (now - ping_sent_at >= self._ping_timeout):
+                    # Koneksi TCP half-open: broker tidak membalas PINGREQ.
+                    self.close()
+                    return
+
+                if not awaiting_pingresp and (now - last_ping >= self.keepalive * 0.6):
+                    try:
+                        self.ping()
+                    except Exception:
+                        self.close()
+                        return
+                    awaiting_pingresp = True
+                    ping_sent_at = now
+                    last_ping = now
+        finally:
+            self._stop.set()
 
     def start(self):
         with self._lock:
