@@ -145,6 +145,7 @@ class _AbortableSession(cr.Session):
         super().__init__(**kwargs)
         self._curlm = _CFFI_LIB.curl_multi_init()
         self._curlm_lock = threading.Lock()
+        self._run_lock = threading.Lock()
         self._multi_idle = threading.Event()
         self._multi_idle.set()
         self._closed_ev = threading.Event()
@@ -171,57 +172,58 @@ class _AbortableSession(cr.Session):
 
     def _run_multi(self, c, cancel_ev, quit_now=None):
         c._ensure_cacert()
-        with self._curlm_lock:
-            cm = self._curlm
-        if cm is None or self._closed_ev.is_set():
-            raise CurlError("curl_multi closed", CurlECode.ABORTED_BY_CALLBACK)
-        self._multi_idle.clear()
-        added = False
-        aborted = False
-        done_code = None
-        try:
-            err = _CFFI_LIB.curl_multi_add_handle(cm, c._curl)
-            if err != 0:
-                raise CurlError("curl_multi_add_handle failed: %s" % err, err)
-            added = True
-            running = _CFFI_FFI.new("int *")
-            numfds = _CFFI_FFI.new("int *")
-            msgs_in_q = _CFFI_FFI.new("int *")
-            while True:
-                if (self._closed_ev.is_set()
-                        or (cancel_ev is not None and cancel_ev.is_set())
-                        or (quit_now is not None and quit_now.is_set())):
-                    aborted = True
-                    break
-                merr = _CFFI_LIB.curl_multi_perform(cm, running)
-                if merr != 0:
-                    raise CurlError("curl_multi_perform failed: %s" % merr, merr)
+        with self._run_lock:
+            with self._curlm_lock:
+                cm = self._curlm
+            if cm is None or self._closed_ev.is_set():
+                raise CurlError("curl_multi closed", CurlECode.ABORTED_BY_CALLBACK)
+            self._multi_idle.clear()
+            added = False
+            aborted = False
+            done_code = None
+            try:
+                err = _CFFI_LIB.curl_multi_add_handle(cm, c._curl)
+                if err != 0:
+                    raise CurlError("curl_multi_add_handle failed: %s" % err, err)
+                added = True
+                running = _CFFI_FFI.new("int *")
+                numfds = _CFFI_FFI.new("int *")
+                msgs_in_q = _CFFI_FFI.new("int *")
                 while True:
-                    msg = _CFFI_LIB.curl_multi_info_read(cm, msgs_in_q)
-                    if msg == _CFFI_FFI.NULL:
+                    if (self._closed_ev.is_set()
+                            or (cancel_ev is not None and cancel_ev.is_set())
+                            or (quit_now is not None and quit_now.is_set())):
+                        aborted = True
                         break
-                    if msg.msg == _CURLMSG_DONE and msg.easy_handle == c._curl:
-                        done_code = int(msg.data.result)
-                if done_code is not None or running[0] == 0:
-                    break
-                if (self._closed_ev.is_set()
-                        or (cancel_ev is not None and cancel_ev.is_set())
-                        or (quit_now is not None and quit_now.is_set())):
-                    aborted = True
-                    break
-                _CFFI_LIB.curl_multi_poll(cm, _CFFI_FFI.NULL, 0, 50, numfds)
-        finally:
-            if added and c._curl is not None:
-                _CFFI_LIB.curl_multi_remove_handle(cm, c._curl)
-            c.clean_handles_and_buffers(True, True)
-            self._multi_idle.set()
-        if aborted:
-            raise CurlError("aborted by cancel event", CurlECode.ABORTED_BY_CALLBACK)
-        cb_exc = c._get_callback_exception()
-        if cb_exc is not None:
-            raise cb_exc
-        if done_code is not None and done_code != 0:
-            c._check_error(done_code, "perform")
+                    merr = _CFFI_LIB.curl_multi_perform(cm, running)
+                    if merr != 0:
+                        raise CurlError("curl_multi_perform failed: %s" % merr, merr)
+                    while True:
+                        msg = _CFFI_LIB.curl_multi_info_read(cm, msgs_in_q)
+                        if msg == _CFFI_FFI.NULL:
+                            break
+                        if msg.msg == _CURLMSG_DONE and msg.easy_handle == c._curl:
+                            done_code = int(msg.data.result)
+                    if done_code is not None or running[0] == 0:
+                        break
+                    if (self._closed_ev.is_set()
+                            or (cancel_ev is not None and cancel_ev.is_set())
+                            or (quit_now is not None and quit_now.is_set())):
+                        aborted = True
+                        break
+                    _CFFI_LIB.curl_multi_poll(cm, _CFFI_FFI.NULL, 0, 50, numfds)
+            finally:
+                if added and c._curl is not None:
+                    _CFFI_LIB.curl_multi_remove_handle(cm, c._curl)
+                c.clean_handles_and_buffers(True, True)
+                self._multi_idle.set()
+            if aborted:
+                raise CurlError("aborted by cancel event", CurlECode.ABORTED_BY_CALLBACK)
+            cb_exc = c._get_callback_exception()
+            if cb_exc is not None:
+                raise cb_exc
+            if done_code is not None and done_code != 0:
+                c._check_error(done_code, "perform")
 
     def _request_once(self, method, url, *args, **kwargs):
         stream = kwargs.get("stream")
@@ -1317,12 +1319,17 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             r_box[0] = r
 
         if r.status_code in (401, 403) and not cancel_ev.is_set():
+            orig_status = r.status_code
+            orig_rem = r.headers.get("x-ratelimit-remaining")
+            orig_err = _baca_body_err(r)[:300].replace("\n", " ")
+            _tutup_resp(r)
+            r = None
+            r_box[0] = None
             try:
                 tok_baru = TOK.get(paksa=True)
             except Exception:
                 tok_baru = None
             if tok_baru:
-                _tutup_resp(r)
                 body["requestId"] = str(uuid.uuid4())
                 hdr["x-venice-request-timestamp-ms"] = str(int(time.time() * 1000))
                 hdr["x-venice-client-attestation"] = tok_baru
@@ -1330,6 +1337,8 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT,
                               stream=True)
                 r_box[0] = r
+            else:
+                return "", orig_status, orig_rem, (orig_err or "token attestation gagal diperbarui")
         if cancel_ev.is_set() or (stop_check and stop_check()):
             sesi_rusak = True
             return "", 499, 0, "dibatalkan pengelola"
@@ -1343,6 +1352,8 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         cadangan = ""
         jenis = {}
         dalam_think = [False]
+        saw_think_open = [False]
+        reas_aktif = bool(body.get("reasoning"))
         serving_model = [None]
         refs = []
 
@@ -1395,6 +1406,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 if potong:
                     if not dalam_think[0]:
                         dalam_think[0] = True
+                        saw_think_open[0] = True
                         emit("<think>")
                     emit(potong)
                     return True
@@ -1409,6 +1421,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 if isinstance(rc, str) and rc:
                     if not dalam_think[0]:
                         dalam_think[0] = True
+                        saw_think_open[0] = True
                         emit("<think>")
                     emit(rc)
                     maju = True
@@ -1416,7 +1429,26 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                     if dalam_think[0]:
                         dalam_think[0] = False
                         emit("</think>")
-                    emit(potong)
+                        emit(potong)
+                    else:
+                        low_p = potong.lower()
+                        if "<think>" in low_p or "<thought>" in low_p or "<reasoning>" in low_p:
+                            saw_think_open[0] = True
+                            emit(potong)
+                        elif reas_aktif and not saw_think_open[0] and ans_len[0] == 0:
+                            idx_ct = low_p.find("</think>")
+                            if idx_ct >= 0:
+                                saw_think_open[0] = True
+                                before = potong[:idx_ct]
+                                after = potong[idx_ct + 8:]
+                                if before:
+                                    emit("<think>" + before + "</think>")
+                                if after:
+                                    emit(after)
+                            else:
+                                emit(potong)
+                        else:
+                            emit(potong)
                     maju = True
                 return maju
             potong = ""
@@ -1491,9 +1523,11 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             _rilis_sesi(rusak=True)
 
 
-def listen(stop, on_msg, topic=None):
-    """Dengarkan topik perintah lewat MQTT, sambung ulang kalau putus."""
+def listen(stop, on_msg, topic=None, wid=None):
+    """Dengarkan topik perintah broadcast & unicast lewat MQTT, sambung ulang kalau putus."""
     topik = topic or TOPIC
+    w_id = wid or WID
+    unicast_topik = (topik + "-" + w_id) if topik and w_id else ""
     while not stop.is_set():
         c = None
         try:
@@ -1505,13 +1539,15 @@ def listen(stop, on_msg, topic=None):
                 if stop.is_set():
                     return
                 try:
-                    on_msg({"message": payload})
+                    on_msg({"topic": t, "message": payload})
                 except Exception:
                     pass
 
             c.on_message = cb
             c.connect()
             c.subscribe(topik)
+            if unicast_topik:
+                c.subscribe(unicast_topik)
             c.start()
             _BUS[0] = c
             _BUS_READY.set()
@@ -1546,13 +1582,27 @@ def _baca_prompt(task):
     return task.get("prompt", "")
 
 
+def _reattach_turn_imgs(data, task):
+    t_imgs = task.get("_turn_imgs")
+    if isinstance(t_imgs, list) and isinstance(data, list):
+        for entry in t_imgs:
+            if isinstance(entry, (list, tuple)) and len(entry) == 3:
+                idx, k, val = entry
+                if (isinstance(idx, int) and 0 <= idx < len(data)
+                        and isinstance(data[idx], dict)
+                        and k in ("images", "imagePath")
+                        and isinstance(val, list)):
+                    data[idx][k] = val
+    return data
+
+
 def _baca_turns(task):
     """Ekstrak daftar `turns` natif dari payload tugas MQTT (`_raw_z`, `turns_z`, atau `turns`)."""
     if task.get("_z_kind") == "turns" and isinstance(task.get("_raw_z"), (bytes, bytearray, memoryview)):
         try:
             data = json.loads(mqtt._safe_zlib_decompress(task["_raw_z"]).decode("utf-8"))
             if isinstance(data, list):
-                return data
+                return _reattach_turn_imgs(data, task)
         except Exception:
             return None
     tz = task.get("turns_z")
@@ -1560,11 +1610,11 @@ def _baca_turns(task):
         try:
             data = json.loads(zlib.decompress(base64.b64decode(tz.encode("ascii"))).decode("utf-8"))
             if isinstance(data, list):
-                return data
+                return _reattach_turn_imgs(data, task)
         except Exception:
             return None
     t = task.get("turns")
-    return t if isinstance(t, list) else None
+    return _reattach_turn_imgs(t, task) if isinstance(t, list) else None
 
 
 class WorkerRuntime:
@@ -1575,6 +1625,7 @@ class WorkerRuntime:
         self.wid = wid or WID
         self.pool_topic = pool_topic if pool_topic is not None else POOL
         self.run_topic = run_topic if run_topic is not None else TOPIC
+        self.unicast_topic = (self.run_topic + "-" + self.wid) if self.run_topic else ""
         self.bus_key = BUS_KEY if bus_key is None else bus_key
         self._replay = mqtt.ReplayGuard()
         self.cap = CAP if cap is None else int(cap)
@@ -1621,11 +1672,25 @@ class WorkerRuntime:
 
     def on_msg(self, o):
         raw = o.get("message", "")
+        msg_topic = o.get("topic")
         if self.bus_key:
-            try:
-                task = mqtt.open_frame_obj(self.bus_key, self.run_topic, raw,
-                                           replay_guard=self._replay)
-            except Exception as e:
+            allowed = (self.run_topic, self.unicast_topic) if self.unicast_topic else (self.run_topic,)
+            if msg_topic is not None:
+                if msg_topic not in allowed:
+                    return
+                topics_try = (msg_topic,)
+            else:
+                topics_try = allowed
+            task = None
+            last_err = None
+            for tp in topics_try:
+                try:
+                    task = mqtt.open_frame_obj(self.bus_key, tp, raw,
+                                               replay_guard=self._replay)
+                    break
+                except Exception as e:
+                    last_err = e
+            if task is None:
                 now_drop = time.monotonic()
                 tampilkan = False
                 with _DROP_LOG_LOCK:
@@ -1633,7 +1698,7 @@ class WorkerRuntime:
                         _DROP_LOG_AT[0] = now_drop
                         tampilkan = True
                 if tampilkan:
-                    print("[worker] frame MQTT non-VE3/rusak dibuang: %s" % str(e)[:120],
+                    print("[worker] frame MQTT non-VE3/rusak dibuang: %s" % str(last_err)[:120],
                           file=sys.stderr, flush=True)
                 return
         else:
@@ -1731,6 +1796,10 @@ class WorkerRuntime:
         delta_utuh = [True]
         stream_len = [0]
         stream_crc = [0]
+        trim_started = [False]
+        trim_ws = []
+        trim_len = [0]
+        trim_crc = [0]
         kunci_delta = threading.Lock()
 
         def flush(paksa=False):
@@ -1739,7 +1808,7 @@ class WorkerRuntime:
                     return
                 now = time.monotonic()
                 if (not paksa and off_awal[0] > 0
-                        and buf_len[0] < 24 and (now - last_flush[0]) < 0.012):
+                        and buf_len[0] < 96 and (now - last_flush[0]) < 0.025):
                     return
                 teks = "".join(buf)
                 buf.clear()
@@ -1762,6 +1831,10 @@ class WorkerRuntime:
                     delta_utuh[0] = True
                     stream_len[0] = 0
                     stream_crc[0] = 0
+                    trim_started[0] = False
+                    trim_ws.clear()
+                    trim_len[0] = 0
+                    trim_crc[0] = 0
                 if self._pub(self.pool_topic, {"t": "d", "id": self.wid, "tid": tid,
                                                "o": -1, "c": ""}) is False:
                     delta_utuh[0] = False
@@ -1771,6 +1844,22 @@ class WorkerRuntime:
                 buf_len[0] += len(teks)
                 stream_len[0] += len(teks)
                 stream_crc[0] = zlib.crc32(teks.encode("utf-8"), stream_crc[0])
+                s_tr = teks if trim_started[0] else teks.lstrip()
+                if s_tr:
+                    trim_started[0] = True
+                    s_rt = s_tr.rstrip()
+                    if not s_rt:
+                        trim_ws.append(s_tr)
+                    else:
+                        if trim_ws:
+                            ws_str = "".join(trim_ws)
+                            trim_len[0] += len(ws_str)
+                            trim_crc[0] = zlib.crc32(ws_str.encode("utf-8"), trim_crc[0])
+                            trim_ws.clear()
+                        trim_len[0] += len(s_rt)
+                        trim_crc[0] = zlib.crc32(s_rt.encode("utf-8"), trim_crc[0])
+                        if len(s_rt) < len(s_tr):
+                            trim_ws.append(s_tr[len(s_rt):])
             flush()
 
         def catat_maju(n):
@@ -1824,9 +1913,11 @@ class WorkerRuntime:
         with kunci_delta:
             s_len = stream_len[0]
             s_crc = stream_crc[0]
+            t_len = trim_len[0]
+            t_crc = trim_crc[0]
         bisa_streamed = bool(
             mau_stream and delta_utuh[0] and status == 200 and not err and ans
-            and s_len == len(ans) and s_crc == ans_crc
+            and s_len > 0 and t_len == len(ans) and t_crc == ans_crc
         )
         pakai_ans_z = bool(
             not bisa_streamed and not self.bus_key and task.get("z_res")
@@ -1847,8 +1938,8 @@ class WorkerRuntime:
                    "err": err, "used": n}
             if bisa_streamed:
                 res["streamed"] = True
-                res["ans_len"] = len(ans)
-                res["ans_crc"] = ans_crc
+                res["ans_len"] = s_len
+                res["ans_crc"] = s_crc
             elif pakai_ans_z and len(ans_z) < len(ans):
                 res["streamed"] = False
                 res["ans_z"] = ans_z
@@ -1885,12 +1976,16 @@ def main():
             ip_box[0] = _session().get("https://api.ipify.org", timeout=4).text.strip() or "?"
         except Exception:
             pass
+        finally:
+            _rilis_sesi()
 
     def _panaskan_tok():
         try:
             TOK.warm()
         except Exception as e:
             print("gagal panaskan token: %s" % str(e)[:120], flush=True)
+        finally:
+            _rilis_sesi()
 
     ip_th = threading.Thread(target=_cari_ip, daemon=True)
     warm_th = threading.Thread(target=_panaskan_tok, daemon=True)
@@ -1914,6 +2009,7 @@ def main():
     ip = ip_box[0]
 
     publish(pool_topik, {"t": "up", "id": WID, "ip": ip, "v": VER_WORKER,
+                         "uc": True,
                          "warm": int((time.monotonic() - t0) * 1000)},
             bus_key=rt.bus_key)
     print("worker %s siap ip=%s warm=%dms" % (
@@ -1923,8 +2019,11 @@ def main():
         while not rt.stop.is_set() and not rt.draining.is_set():
             if rt.stop.wait(15) or rt.draining.is_set():
                 return
+            with rt.kunci:
+                used_now = rt.used
             publish(pool_topik, {"t": "up", "id": WID, "ip": ip, "beat": True,
-                                 "v": VER_WORKER}, bus_key=rt.bus_key)
+                                 "v": VER_WORKER, "uc": True, "used": used_now},
+                    bus_key=rt.bus_key)
             with rt.kunci:
                 yatim_age = time.monotonic() - rt.yatim_at
                 if yatim_age > 90:
