@@ -75,8 +75,8 @@ MODELS = {
         "context_length": 128000,
         "reasoning": False,
         "reason_toggle": False,
-        "vision": True,
-        "max_images": 10,
+        "vision": False,
+        "max_images": 0,
     },
     "nvidia-nemotron-3-5-lightning-30b-a3b": {
         "context_length": 262144,

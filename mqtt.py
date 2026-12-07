@@ -4,13 +4,12 @@ Dipakai oleh `worker.py` (di runner GitHub) dan `pool.py` (di mesin lokal).
 Mendukung CONNECT/CONNACK, PUBLISH (QoS 0/1 PUBACK), SUBSCRIBE/SUBACK,
 PINGREQ/PINGRESP, deteksi koneksi half-open TCP, batas ukuran paket maksimum,
 `selectors` tanpa batas 1024 FD, enkripsi AEAD Encrypt-then-MAC (`seal_frame` /
-`open_frame` + `ReplayGuard`), serta penutupan socket yang thread-safe.
+`open_frame_obj` + `ReplayGuard`), serta penutupan socket yang thread-safe.
 """
 import base64
 import hashlib
 import hmac
 import json
-import math
 import secrets
 import selectors
 import socket
@@ -231,29 +230,6 @@ def _open_ve3(key_b, topic, raw_bytes, replay_guard=None, max_skew_s=120.0):
         raise ValueError("frame MQTT replay terdeteksi")
     pt = _stream_xor_v2(key_b, nonce, ct)
     return flags, pt
-
-
-def open_frame(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
-    """Verifikasi HMAC + kesegaran timestamp + anti-replay, lalu dekripsi frame biner `VE3` (v29)."""
-    key_b = key.encode("utf-8") if isinstance(key, str) else bytes(key)
-    if not isinstance(raw_msg, (bytes, bytearray, memoryview)) or len(raw_msg) < 3 or bytes(raw_msg[:3]) != _VE3_MAGIC:
-        raise ValueError("frame MQTT wajib biner VE3 (v29)")
-    flags, pt = _open_ve3(key_b, topic, raw_msg, replay_guard=replay_guard, max_skew_s=max_skew_s)
-    if flags & _VE3_FLAG_HYBRID:
-        if len(pt) < 4:
-            raise ValueError("hybrid frame VE3 rusak")
-        meta_len = struct.unpack_from("!I", pt, 0)[0]
-        if meta_len > len(pt) - 4:
-            raise ValueError("panjang meta VE3 tidak valid")
-        meta = json.loads(bytes(pt[4:4 + meta_len]).decode("utf-8"))
-        if not isinstance(meta, dict):
-            raise ValueError("meta VE3 bukan objek")
-        z_field = "turns_z" if (flags & _VE3_FLAG_TURNS) else "prompt_z"
-        meta[z_field] = base64.b64encode(pt[4 + meta_len:]).decode("ascii")
-        return json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
-    if flags & _VE3_FLAG_ZLIB:
-        pt = _safe_zlib_decompress(pt)
-    return pt.decode("utf-8")
 
 
 def open_frame_obj(key, topic, raw_msg, replay_guard=None, max_skew_s=120.0):
