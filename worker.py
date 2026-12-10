@@ -113,18 +113,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "32"
-
-
-def _profil_aktif():
-    v = (os.environ.get("VENICE_PROFILE") or "").strip().lower()
-    return v in ("1", "true", "ya", "yes", "on")
-
-
-def _profil_catat(tid, fase, ms):
-    if not _profil_aktif():
-        return
-    print("[profil-w] %s %-18s %8.1f ms" % (tid, fase, ms), flush=True)
+VER_WORKER = "31"
 
 _BUS = [None]
 _BUS_READY = threading.Event()
@@ -1834,7 +1823,6 @@ class WorkerRuntime:
 
     def _kerja(self, tid, task):
         t1 = time.monotonic()
-        _t_kerja = t1
         mau_stream = bool(task.get("stream"))
         nadi_stop = threading.Event()
         maju = [0]
@@ -1884,14 +1872,9 @@ class WorkerRuntime:
                                            "o": offset_kirim, "c": teks}) is False:
                 delta_utuh[0] = False
 
-        _t_token = [False]
-
         def on_delta(off, teks):
             if not mau_stream:
                 return
-            if not _t_token[0] and teks:
-                _t_token[0] = True
-                _profil_catat(tid, "token-pertama", (time.monotonic() - _t_kerja) * 1000)
             if off < 0:
                 with kunci_delta:
                     buf.clear()
