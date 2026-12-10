@@ -113,7 +113,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "29"
+VER_WORKER = "30"
 
 _BUS = [None]
 _BUS_READY = threading.Event()
@@ -1158,6 +1158,40 @@ def _tutup_resp(r):
         pass
 
 
+def _rapikan_pesan_error(teks, maks=300):
+    """Ubah body error mentah (sering HTML Cloudflare) jadi pesan ringkas yang bisa dibaca.
+
+    Tanpa ini, log & pesan error ke klien dipenuhi tag HTML sepanjang ratusan karakter
+    sehingga penyebab sebenarnya (mis. HTTP 413 / rate limit) tidak terlihat.
+    """
+    s = (teks or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    # Deteksi halaman HTML (Cloudflare/Venice error page).
+    if low.startswith("<!doctype") or low.startswith("<html") or "<html" in low[:400]:
+        judul = ""
+        m = re.search(r"<title[^>]*>(.*?)</title>", s, re.S | re.I)
+        if m:
+            judul = re.sub(r"\s+", " ", m.group(1)).strip()
+        kode = ""
+        m2 = re.search(r"(?:error code|error)\s*[:#]?\s*(\d{3,4})", s, re.I)
+        if m2:
+            kode = " [code %s]" % m2.group(1)
+        inti = ""
+        for pola in (r"cloudflare", r"rate limit", r"too many requests",
+                     r"request entity too large", r"payload too large",
+                     r"service unavailable", r"bad gateway", r"timeout"):
+            if pola in low:
+                inti = pola
+                break
+        return ("HTML error page%s%s%s"
+                % ((": " + judul) if judul else "", kode,
+                   (" (" + inti + ")") if inti else ""))[:maks]
+    # Rapikan whitespace berlebih pada body non-HTML.
+    return re.sub(r"\s+", " ", s)[:maks]
+
+
 def _baca_body_err(resp, max_bytes=8192):
     """Baca & cache body error (termasuk respons `curl_cffi` `stream=True` yang `r.text == ""`)."""
     if resp is None:
@@ -1321,7 +1355,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
         if r.status_code in (401, 403) and not cancel_ev.is_set():
             orig_status = r.status_code
             orig_rem = r.headers.get("x-ratelimit-remaining")
-            orig_err = _baca_body_err(r)[:300].replace("\n", " ")
+            orig_err = _rapikan_pesan_error(_baca_body_err(r))
             _tutup_resp(r)
             r = None
             r_box[0] = None
@@ -1343,7 +1377,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             sesi_rusak = True
             return "", 499, 0, "dibatalkan pengelola"
         if r.status_code != 200:
-            err = _baca_body_err(r)[:300].replace("\n", " ")
+            err = _rapikan_pesan_error(_baca_body_err(r))
             return "", r.status_code, r.headers.get("x-ratelimit-remaining"), \
                 err or ("HTTP %s tanpa body" % r.status_code)
 
