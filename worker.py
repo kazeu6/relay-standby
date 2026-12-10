@@ -113,7 +113,7 @@ MQTT_USER = (os.environ.get("MQTT_USER") or "").strip() or None
 MQTT_PASS = (os.environ.get("MQTT_PASS") or "").strip() or None
 BUS_KEY = os.environ.get("BUS_KEY") or os.environ.get("VENICE_BUS_KEY") or ""
 WID = uuid.uuid4().hex[:8]
-VER_WORKER = "30"
+VER_WORKER = "31"
 
 _BUS = [None]
 _BUS_READY = threading.Event()
@@ -121,6 +121,19 @@ _KIRIM = []
 _KIRIM_LOCK = threading.Lock()
 _KIRIM_COND = threading.Condition(_KIRIM_LOCK)
 _KIRIM_MAX_DELTA = 200
+# Ambang flush delta streaming.
+#
+# Latensi token ke klien ditentukan oleh JENDELA WAKTU, bukan ukuran buffer:
+# upstream Venice mengirim ~20 char tiap ~41 ms, jadi jendela 12 ms membuat
+# setiap chunk langsung diteruskan (0 ms tambahan). Dulu jendelanya 25 ms
+# dengan ambang 96 char, sehingga saat chunk hanya ~20 char proxy menahan
+# sampai 4 chunk (~160 ms) sebelum mengirim apa pun.
+#
+# `_FLUSH_MIN_CHARS` kini hanya jaring pengaman agar buffer tidak menumpuk
+# saat throughput sangat tinggi; jangan dipakai sebagai pemicu utama karena
+# itu akan memecah burst kecil menjadi banyak frame.
+_FLUSH_MIN_CHARS = 4096
+_FLUSH_MAX_DETIK = 0.012
 _KIRIM_MAX_TOTAL = 500
 _DROP_LOG_LOCK = threading.Lock()
 _DROP_LOG_AT = [0.0]
@@ -1841,8 +1854,13 @@ class WorkerRuntime:
                 if not buf:
                     return
                 now = time.monotonic()
+                # Ambang flush dipertahankan kecil: tiap delay di sini langsung
+                # menambah latensi token ke klien (bukan hanya mengurangi jumlah
+                # paket MQTT), jadi jangan menahan delta lebih lama dari ~1 chunk.
+                # `off_awal[0] == 0` berarti ini flush pertama: kirim seketika.
                 if (not paksa and off_awal[0] > 0
-                        and buf_len[0] < 96 and (now - last_flush[0]) < 0.025):
+                        and buf_len[0] < _FLUSH_MIN_CHARS
+                        and (now - last_flush[0]) < _FLUSH_MAX_DETIK):
                     return
                 teks = "".join(buf)
                 buf.clear()
