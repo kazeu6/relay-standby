@@ -25,8 +25,11 @@ jobs:
     steps:
       - name: jalankan
         env:
-          TOPIC: ${{ secrets.VENICE_TOPIC || inputs.topic }}
-          POOL: ${{ secrets.VENICE_POOL || inputs.pool }}
+          # Input dispatch diutamakan: relay yang memicu worker selalu mengirim
+          # topiknya sendiri, jadi beberapa relay (laptop, server) tidak saling
+          # menimpa. Secret hanya cadangan untuk `gh workflow run` manual.
+          TOPIC: ${{ inputs.topic || secrets.VENICE_TOPIC }}
+          POOL: ${{ inputs.pool || secrets.VENICE_POOL }}
           IDLE: ${{ inputs.idle }}
           BUS_KEY: ${{ secrets.VENICE_BUS_KEY }}
           MQTT_HOST: ${{ secrets.VENICE_MQTT_HOST }}

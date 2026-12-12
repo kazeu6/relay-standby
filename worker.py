@@ -404,6 +404,18 @@ _SESI_IDLE_MAKS = 4
 S = None
 
 
+def sesi_untuk(interface=None):
+    """Buat sesi HTTP baru yang dipatok ke `interface` (nama iface atau IP sumber).
+
+    Dipakai backend lokal (`lokal.py`): source address tidak bisa berubah di
+    tengah koneksi yang sudah jadi, jadi tiap address IPv6 butuh sesi sendiri
+    agar keep-alive HTTP/2 tidak memakai ulang koneksi milik address lain.
+    """
+    s = _AbortableSession(impersonate="chrome", interface=interface)
+    s.headers.update({"user-agent": UA})
+    return s
+
+
 def _session():
     if S is not None:
         return S
@@ -412,8 +424,7 @@ def _session():
         with _SESI_LOCK:
             s = _SESI_IDLE.pop() if _SESI_IDLE else None
         if s is None:
-            s = _AbortableSession(impersonate="chrome")
-            s.headers.update({"user-agent": UA})
+            s = sesi_untuk()
         _SESI.s = s
     return s
 
@@ -578,7 +589,25 @@ TOK = Tokens()
 # + `enableLargeContextChat: true` + `includeVeniceSystemPrompt: false`.
 CHAT_URL = "https://outerface.venice.ai/api/inference/chat"
 
-_HTTP_TIMEOUT = (15, 120)
+
+def _timeout_http():
+    """Timeout `(connect, baca)` untuk request Classic.
+
+    Connect 15 dtk terlalu lama untuk backend rotasi IPv6: satu address yang
+    blackhole membuat satu request menggantung 15 dtk, dan `lokal.ask()` mencoba
+    sampai 4 address -> pengguna melihat layar diam ~60 dtk sebelum fallback.
+    Karena address yang sehat menjawab < 1 dtk (terukur 0.4-2.3 dtk), connect
+    pendek membuat address mati cepat dilewati tanpa mengorbankan yang sehat.
+    """
+    try:
+        con = float((os.environ.get("VENICE_HTTP_CONNECT_TIMEOUT") or "").strip() or 6.0)
+    except ValueError:
+        con = 6.0
+    try:
+        baca = float((os.environ.get("VENICE_HTTP_READ_TIMEOUT") or "").strip() or 120.0)
+    except ValueError:
+        baca = 120.0
+    return (max(1.0, con), max(5.0, baca))
 
 _LCC_LOCK = threading.Lock()
 _LCC = [True]
@@ -1248,9 +1277,16 @@ def _encode_body(body):
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
-    """Satu chat murni lewat Classic `/api/inference/chat`. Kembalikan (jawaban, status, sisa_kuota, err)."""
-    sesi = _session()
+def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None, sesi=None):
+    """Satu chat murni lewat Classic `/api/inference/chat`. Kembalikan (jawaban, status, sisa_kuota, err).
+
+    `sesi` opsional: sesi HTTP yang sudah dipatok ke satu source IP (backend
+    lokal). Bila diisi, sesi itu TIDAK dikembalikan ke pool keep-alive global
+    dan tidak ditutup di sini — pemiliknya yang mengelola siklus hidupnya.
+    """
+    sesi_milik_pemanggil = sesi is not None
+    sesi = sesi if sesi_milik_pemanggil else _session()
+
     hdr = {**H, "accept": "text/event-stream",
            "x-venice-client-attestation": TOK.get(),
            "x-venice-locale": "en-US",
@@ -1302,7 +1338,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
     sesi_rusak = False
     r = None
     try:
-        r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+        r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
         r_box[0] = r
         # Pemulihan otomatis HTTP 413 (`USER_PROMPT_TOO_LONG` pada tier gratis ~25k tok/single-turn):
         # pecah systemPrompt > 28k & naikkan pesan user besar ke `isFile: True` + penutup pendek.
@@ -1313,7 +1349,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 continue
             _tutup_resp(r)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
             r_box[0] = r
 
         # Urutan fallback HTTP 400 aman: systemPrompt > 32k DULU sebelum LCC,
@@ -1329,7 +1365,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             if sisa_sp:
                 body["prompt"] = [{"role": "user", "content": sisa_sp, "isFile": True}] + list(body.get("prompt") or [])
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
             r_box[0] = r
 
         if (r.status_code == 400 and not cancel_ev.is_set()
@@ -1339,14 +1375,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
             r_box[0] = r
 
         if r.status_code == 400 and not cancel_ev.is_set() and body.get("enableLargeContextChat"):
             _tutup_resp(r)
             body.pop("enableLargeContextChat", None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
             r_box[0] = r
             if r.status_code == 200:
                 with _LCC_LOCK:
@@ -1362,7 +1398,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
             for k in ("maxResponseTokens", "temperature", "topP", "stripThinkingResponse", "conversationType"):
                 body.pop(k, None)
             _siap_ulang()
-            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT, stream=True)
+            r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(), stream=True)
             r_box[0] = r
 
         if r.status_code in (401, 403) and not cancel_ev.is_set():
@@ -1381,7 +1417,7 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 hdr["x-venice-request-timestamp-ms"] = str(int(time.time() * 1000))
                 hdr["x-venice-client-attestation"] = tok_baru
                 body_bytes = _encode_body(body)
-                r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_HTTP_TIMEOUT,
+                r = sesi.post(CHAT_URL, headers=hdr, data=body_bytes, timeout=_timeout_http(),
                               stream=True)
                 r_box[0] = r
             else:
@@ -1566,7 +1602,14 @@ def ask(prompt, on_delta=None, on_maju=None, stop_check=None, opts=None):
                 sesi.set_cancel_event(None)
             except Exception:
                 pass
-        if sesi_rusak:
+        if sesi_milik_pemanggil:
+            # Sesi milik backend lokal: pemanggil yang menutup / memakai ulang.
+            if sesi_rusak:
+                try:
+                    sesi.close()
+                except Exception:
+                    pass
+        elif sesi_rusak:
             _rilis_sesi(rusak=True)
 
 
